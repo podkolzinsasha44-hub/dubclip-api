@@ -4,6 +4,7 @@ import cors from "cors";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs/promises";
+import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { Readable } from "node:stream";
@@ -540,76 +541,127 @@ const TWITCH_GQL_URL = "https://gql.twitch.tv/gql";
 const TWITCH_CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 const TWITCH_PERIODS = new Set(["LAST_DAY", "LAST_WEEK", "LAST_MONTH", "ALL_TIME"]);
 
+const STREAMER_ALIASES = {
+  evelone: "evelone2004",
+  evelone192: "evelone2004",
+  эвелон: "evelone2004",
+  бустер: "buster",
+  строго: "strogo",
+  братишкин: "bratishkinoff",
+  зубарев: "zubarefff",
+  пятерка: "5opka",
+  пятёрка: "5opka",
+  стинт: "stintik",
+  злой: "zloyn",
+  ростик: "rostislav_999",
+  дипинс: "deepins02",
+  мазелов: "mazellovvv",
+  шадоукек: "shadowkekw",
+  кореш: "koreshzy",
+  парадеевич: "paradeev1ch",
+  т2х2: "t2x2",
+};
+
+async function fetchTwitchClips(login, period, limit) {
+  const gqlRes = await fetch(TWITCH_GQL_URL, {
+    method: "POST",
+    headers: {
+      "Client-ID": TWITCH_CLIENT_ID,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      query: `query($login:String!,$limit:Int!){
+        user(login:$login){
+          displayName
+          profileImageURL(width:70)
+          clips(first:$limit,criteria:{filter:${period}}){
+            edges{
+              node{
+                slug
+                title
+                viewCount
+                durationSeconds
+                createdAt
+                thumbnailURL
+                url
+              }
+            }
+          }
+        }
+      }`,
+      variables: { login, limit },
+    }),
+  });
+
+  if (!gqlRes.ok) {
+    throw new Error(`Twitch GQL вернул ${gqlRes.status}`);
+  }
+
+  const json = await gqlRes.json();
+  const user = json?.data?.user;
+  if (!user) return null;
+
+  const clips = (user.clips?.edges || [])
+    .map((e) => e?.node)
+    .filter(Boolean)
+    .map((c) => ({
+      slug: c.slug,
+      title: c.title || "Без названия",
+      viewCount: Number(c.viewCount) || 0,
+      durationSeconds: Number(c.durationSeconds) || 0,
+      createdAt: c.createdAt || "",
+      thumbnailURL: c.thumbnailURL || "",
+      url: c.url || `https://clips.twitch.tv/${c.slug}`,
+    }));
+
+  return {
+    displayName: user.displayName || login,
+    avatarUrl: user.profileImageURL || "",
+    clips,
+  };
+}
+
 app.get("/api/twitch/clips", async (req, res) => {
   try {
-    const login = String(req.query.login || "").trim().toLowerCase();
+    const rawLogin = String(req.query.login || "").trim().toLowerCase().replace(/^@/, "");
+    const login = STREAMER_ALIASES[rawLogin] || rawLogin;
     if (!/^[a-z0-9_]{2,30}$/.test(login)) {
       return res.status(400).json({ error: "Некорректный Twitch-ник (только латиница, цифры и _)" });
     }
     const rawPeriod = String(req.query.period || "LAST_WEEK").toUpperCase();
-    const period = TWITCH_PERIODS.has(rawPeriod) ? rawPeriod : "LAST_WEEK";
+    const requestedPeriod = TWITCH_PERIODS.has(rawPeriod) ? rawPeriod : "LAST_WEEK";
     const limit = Math.min(20, Math.max(1, Number(req.query.limit) || 12));
 
-    const gqlRes = await fetch(TWITCH_GQL_URL, {
-      method: "POST",
-      headers: {
-        "Client-ID": TWITCH_CLIENT_ID,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        query: `query($login:String!,$limit:Int!){
-          user(login:$login){
-            displayName
-            profileImageURL(width:70)
-            clips(first:$limit,criteria:{filter:${period}}){
-              edges{
-                node{
-                  slug
-                  title
-                  viewCount
-                  durationSeconds
-                  createdAt
-                  thumbnailURL
-                  url
-                }
-              }
-            }
-          }
-        }`,
-        variables: { login, limit },
-      }),
-    });
+    const fallbackChain =
+      requestedPeriod === "LAST_DAY"
+        ? ["LAST_DAY", "LAST_WEEK", "LAST_MONTH", "ALL_TIME"]
+        : requestedPeriod === "LAST_WEEK"
+          ? ["LAST_WEEK", "LAST_MONTH", "ALL_TIME"]
+          : requestedPeriod === "LAST_MONTH"
+            ? ["LAST_MONTH", "ALL_TIME"]
+            : ["ALL_TIME"];
 
-    if (!gqlRes.ok) {
-      return res.status(502).json({ error: `Twitch GQL вернул ${gqlRes.status}` });
+    let actualPeriod = requestedPeriod;
+    let data = null;
+
+    for (const p of fallbackChain) {
+      data = await fetchTwitchClips(login, p, limit);
+      if (!data) {
+        return res.status(404).json({ error: `Канал "${login}" не найден на Twitch` });
+      }
+      actualPeriod = p;
+      if (data.clips.length > 0) break;
     }
-
-    const json = await gqlRes.json();
-    const user = json?.data?.user;
-    if (!user) {
-      return res.status(404).json({ error: `Канал "${login}" не найден на Twitch` });
-    }
-
-    const clips = (user.clips?.edges || [])
-      .map((e) => e?.node)
-      .filter(Boolean)
-      .map((c) => ({
-        slug: c.slug,
-        title: c.title || "Без названия",
-        viewCount: Number(c.viewCount) || 0,
-        durationSeconds: Number(c.durationSeconds) || 0,
-        createdAt: c.createdAt || "",
-        thumbnailURL: c.thumbnailURL || "",
-        url: c.url || `https://clips.twitch.tv/${c.slug}`,
-      }));
 
     res.json({
       ok: true,
       login,
-      displayName: user.displayName || login,
-      avatarUrl: user.profileImageURL || "",
-      period,
-      clips,
+      displayName: data.displayName,
+      avatarUrl: data.avatarUrl,
+      period: actualPeriod,
+      requestedPeriod,
+      fallbackUsed: actualPeriod !== requestedPeriod,
+      clips: data.clips,
     });
   } catch (err) {
     res.status(500).json({ error: `Ошибка Twitch: ${err?.message || String(err)}` });
@@ -717,6 +769,332 @@ app.get(/^\/api\/hf\/(.+)$/, async (req, res) => {
   }
 });
 
+// ---------------- Telegram Bot Webhook + PRO Credits + Referrals ----------------
+const BOT_TOKEN = (process.env.BOT_TOKEN || "").trim();
+const WEBAPP_URL = (process.env.WEBAPP_URL || "https://kngeeks.gitverse.site/").trim();
+const REQUIRED_CHANNEL = (process.env.REQUIRED_CHANNEL || "").trim();
+const BOT_USERNAME = (process.env.BOT_USERNAME || "clipfarm_app_bot").trim();
+const USERS_FILE = path.join(os.tmpdir(), "clipfarm_users.json");
+
+const PLANS = {
+  start: { title: "ClipFarm PRO · Старт (15 роликов)", description: "15 роликов 9:16 без водяного знака", stars: 150, credits: 15 },
+  solo: { title: "ClipFarm PRO · Соло (60 роликов)", description: "60 роликов без водяного знака + уникализация", stars: 350, credits: 60 },
+  farm: { title: "ClipFarm PRO · Ферма (200 роликов)", description: "200 роликов без водяного знака для контент-ферм", stars: 900, credits: 200 },
+};
+
+let usersCache = null;
+
+async function loadUsers() {
+  if (usersCache) return usersCache;
+  try {
+    const raw = await fs.readFile(USERS_FILE, "utf8");
+    usersCache = JSON.parse(raw);
+  } catch {
+    usersCache = {};
+  }
+  return usersCache;
+}
+
+async function saveUsers(users) {
+  usersCache = users;
+  try {
+    await fs.writeFile(USERS_FILE, JSON.stringify(users), "utf8");
+  } catch {
+    // ignore tmp write errors
+  }
+}
+
+async function getOrCreateUser(tgId) {
+  const id = String(tgId);
+  const users = await loadUsers();
+  if (!users[id]) {
+    users[id] = { plan: "free", credits: 0, referrals: 0, createdAt: Date.now() };
+    await saveUsers(users);
+  }
+  return { users, user: users[id], id };
+}
+
+function getWebhookSecret() {
+  if (process.env.TG_WEBHOOK_SECRET) return process.env.TG_WEBHOOK_SECRET.trim();
+  if (!BOT_TOKEN) return "";
+  return crypto.createHash("sha256").update(BOT_TOKEN).digest("hex").slice(0, 24);
+}
+
+function verifyTelegramInitData(initData, botToken) {
+  if (!initData || !botToken) return null;
+  try {
+    const params = new URLSearchParams(initData);
+    const hash = params.get("hash");
+    if (!hash) return null;
+    params.delete("hash");
+    const pairs = [...params.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => `${k}=${v}`)
+      .join("\n");
+    const secretKey = crypto.createHmac("sha256", "WebAppData").update(botToken).digest();
+    const expected = crypto.createHmac("sha256", secretKey).update(pairs).digest("hex");
+    if (expected !== hash) return null;
+    const userRaw = params.get("user");
+    return userRaw ? JSON.parse(userRaw) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function tgApi(method, payload = {}) {
+  if (!BOT_TOKEN) return { ok: false, description: "BOT_TOKEN not configured" };
+  const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return res.json();
+}
+
+async function isChannelMember(userId) {
+  if (!REQUIRED_CHANNEL) return true;
+  const res = await tgApi("getChatMember", { chat_id: REQUIRED_CHANNEL, user_id: userId });
+  return ["member", "administrator", "creator"].includes(res?.result?.status);
+}
+
+const GUIDE_TEXT =
+  "Где реально платят за нарезки в 2026:\n\n" +
+  "1. Whop Content Rewards / Klip Hub — $0.8–$2.0 за 1 000 просмотров (CPM) за клипы подкастов, игр и брендов.\n" +
+  "2. Конкурсы RU-стримеров (Buster, Evelone, Mellstroy) — крупные призовые фонды за лучшие вирусные ролики.\n" +
+  "3. УБТ-воронка в Telegram — залив клипов 9:16 в TikTok/Shorts и перелив трафика в свой ТГ-канал (реклама, CPA, Stars).\n\n" +
+  "Важно: прямой фикс-ставки за 1000 просмотров у RU-стримеров на постоянке сейчас нет — деньги идут через Whop, конкурсы и свой трафик.";
+
+async function sendPlansMenu(chatId) {
+  await tgApi("sendMessage", {
+    chat_id: chatId,
+    text: "Тарифы ClipFarm PRO (без водяного знака, оплата в Telegram Stars):",
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: "Старт · 15 роликов — 150 ⭐", callback_data: "buy:start" }],
+        [{ text: "Соло · 60 роликов — 350 ⭐", callback_data: "buy:solo" }],
+        [{ text: "Ферма · 200 роликов — 900 ⭐", callback_data: "buy:farm" }],
+      ],
+    },
+  });
+}
+
+async function sendInvoiceForPlan(chatId, userId, planKey) {
+  const plan = PLANS[planKey];
+  if (!plan) return;
+  await tgApi("sendInvoice", {
+    chat_id: chatId,
+    title: plan.title,
+    description: plan.description,
+    payload: `plan:${planKey}:${userId}`,
+    currency: "XTR",
+    prices: [{ label: plan.title, amount: plan.stars }],
+  });
+}
+
+async function handleTgUpdate(update) {
+  if (update.pre_checkout_query) {
+    await tgApi("answerPreCheckoutQuery", {
+      pre_checkout_query_id: update.pre_checkout_query.id,
+      ok: true,
+    });
+    return;
+  }
+
+  if (update.callback_query) {
+    const cb = update.callback_query;
+    const chatId = cb.message?.chat?.id;
+    const data = cb.data || "";
+    await tgApi("answerCallbackQuery", { callback_query_id: cb.id });
+    if (!chatId) return;
+
+    if (data === "buy_menu") return sendPlansMenu(chatId);
+    if (data === "guide") {
+      await tgApi("sendMessage", { chat_id: chatId, text: GUIDE_TEXT });
+      return;
+    }
+    if (data === "ref") {
+      const { user } = await getOrCreateUser(cb.from.id);
+      await tgApi("sendMessage", {
+        chat_id: chatId,
+        text: `Твоя реферальная ссылка (+3 PRO-ролика за каждого друга):\nhttps://t.me/${BOT_USERNAME}?start=ref_${cb.from.id}\n\nПриглашено: ${user.referrals} · Баланс PRO: ${user.credits}`,
+      });
+      return;
+    }
+    if (data.startsWith("buy:")) {
+      return sendInvoiceForPlan(chatId, cb.from.id, data.split(":")[1]);
+    }
+    return;
+  }
+
+  const msg = update.message;
+  if (!msg) return;
+  const chatId = msg.chat?.id;
+  const userId = msg.from?.id;
+  const text = (msg.text || "").trim();
+  if (!chatId || !userId) return;
+
+  if (msg.successful_payment) {
+    const payment = msg.successful_payment;
+    const parts = String(payment.invoice_payload || "").split(":");
+    const planKey = parts[1];
+    const plan = PLANS[planKey];
+    const { users, user } = await getOrCreateUser(userId);
+    if (plan) {
+      user.plan = planKey;
+      user.credits = (user.credits || 0) + plan.credits;
+      await saveUsers(users);
+    }
+    await tgApi("sendMessage", {
+      chat_id: chatId,
+      text: `Оплата ${payment.total_amount} ⭐ прошла! Начислено ${plan?.credits || 0} PRO-роликов (баланс: ${user.credits}).`,
+      reply_markup: {
+        inline_keyboard: [[{ text: "Открыть ClipFarm", web_app: { url: WEBAPP_URL } }]],
+      },
+    });
+    return;
+  }
+
+  if (text.startsWith("/pro")) return sendPlansMenu(chatId);
+  if (text.startsWith("/guide")) {
+    await tgApi("sendMessage", { chat_id: chatId, text: GUIDE_TEXT });
+    return;
+  }
+  if (text.startsWith("/ref")) {
+    const { user } = await getOrCreateUser(userId);
+    await tgApi("sendMessage", {
+      chat_id: chatId,
+      text: `Твоя реферальная ссылка (+3 PRO-ролика за каждого друга):\nhttps://t.me/${BOT_USERNAME}?start=ref_${userId}\n\nПриглашено: ${user.referrals} · Баланс PRO: ${user.credits}`,
+    });
+    return;
+  }
+
+  if (text.startsWith("/start")) {
+    const arg = text.split(/\s+/)[1] || "";
+    const users = await loadUsers();
+    const isNew = !users[String(userId)];
+    const { user } = await getOrCreateUser(userId);
+
+    if (isNew && arg.startsWith("ref_")) {
+      const refId = arg.slice(4);
+      if (refId && refId !== String(userId)) {
+        const all = await loadUsers();
+        if (all[refId]) {
+          all[refId].credits = (all[refId].credits || 0) + 3;
+          all[refId].referrals = (all[refId].referrals || 0) + 1;
+          user.credits = (user.credits || 0) + 1;
+          user.referredBy = refId;
+          await saveUsers(all);
+          await tgApi("sendMessage", {
+            chat_id: refId,
+            text: `По твоей ссылке зашёл друг! Начислено +3 PRO-ролика (баланс: ${all[refId].credits}).`,
+          });
+        }
+      }
+    }
+
+    if (!(await isChannelMember(userId))) {
+      await tgApi("sendMessage", {
+        chat_id: chatId,
+        text: `Подпишись на канал ${REQUIRED_CHANNEL}, чтобы открыть ClipFarm и получить доступ к нарезкам 9:16, затем нажми /start снова.`,
+      });
+      return;
+    }
+
+    if (arg.startsWith("buy_")) {
+      const planKey = arg.slice(4);
+      if (PLANS[planKey]) {
+        return sendInvoiceForPlan(chatId, userId, planKey);
+      }
+    }
+
+    await tgApi("sendMessage", {
+      chat_id: chatId,
+      text:
+        "ClipFarm — студия нарезки топ-клипов Twitch в TikTok / Shorts 9:16:\n" +
+        "• Вебка сверху + игра снизу\n" +
+        "• 5 неоновых залипалок + русские субтитры\n" +
+        `• Твой баланс PRO: ${user.credits} рол.`,
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: "Запустить ClipFarm", web_app: { url: WEBAPP_URL } }],
+          [
+            { text: "PRO без знака ⭐", callback_data: "buy_menu" },
+            { text: "База выплат 2026", callback_data: "guide" },
+          ],
+          [{ text: "+3 PRO за друга", callback_data: "ref" }],
+        ],
+      },
+    });
+  }
+}
+
+app.get("/api/me", async (req, res) => {
+  const initData = String(req.headers["x-telegram-init-data"] || "");
+  const tgUser = verifyTelegramInitData(initData, BOT_TOKEN);
+  if (!tgUser?.id) {
+    return res.json({
+      ok: true,
+      isPro: false,
+      credits: 0,
+      plan: "free",
+      referrals: 0,
+      botUsername: BOT_USERNAME,
+    });
+  }
+  const { user } = await getOrCreateUser(tgUser.id);
+  res.json({
+    ok: true,
+    tgId: tgUser.id,
+    isPro: (user.credits || 0) > 0,
+    credits: user.credits || 0,
+    plan: user.credits > 0 ? user.plan || "start" : "free",
+    referrals: user.referrals || 0,
+    botUsername: BOT_USERNAME,
+  });
+});
+
+app.post("/api/credits/consume", async (req, res) => {
+  const initData = String(req.headers["x-telegram-init-data"] || "");
+  const tgUser = verifyTelegramInitData(initData, BOT_TOKEN);
+  if (!tgUser?.id) {
+    return res.status(401).json({ error: "Только для пользователей Telegram Mini App" });
+  }
+  const { users, user } = await getOrCreateUser(tgUser.id);
+  if ((user.credits || 0) <= 0) {
+    return res.json({ ok: true, consumed: false, isPro: false, credits: 0 });
+  }
+  user.credits -= 1;
+  await saveUsers(users);
+  res.json({
+    ok: true,
+    consumed: true,
+    isPro: user.credits > 0,
+    credits: user.credits,
+  });
+});
+
+app.get("/api/tg/setup", async (req, res) => {
+  if (!BOT_TOKEN) return res.status(400).json({ error: "BOT_TOKEN не задан на Render" });
+  const expected = getWebhookSecret();
+  if (String(req.query.secret || "") !== expected) {
+    return res.status(403).json({ error: "Неверный secret" });
+  }
+  const hookUrl = `https://dubclip-api.onrender.com/api/tg/webhook/${expected}`;
+  const resp = await tgApi("setWebhook", { url: hookUrl });
+  res.json({ ok: true, webhookSet: resp?.ok, hookUrl });
+});
+
+app.post("/api/tg/webhook/:secret", (req, res) => {
+  const expected = getWebhookSecret();
+  if (!expected || req.params.secret !== expected) {
+    return res.sendStatus(403);
+  }
+  res.sendStatus(200);
+  handleTgUpdate(req.body || {}).catch((err) => {
+    console.error("TG webhook error:", err?.message || err);
+  });
+});
+
 app.listen(PORT, () => {
-  console.log(`DubClip API listening on http://localhost:${PORT}`);
+  console.log(`ClipFarm API listening on http://localhost:${PORT}`);
 });
