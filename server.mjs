@@ -5,7 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import fs from "node:fs/promises";
 import crypto from "node:crypto";
+import dns from "node:dns";
+import https from "node:https";
 import { execFile } from "node:child_process";
+
+dns.setDefaultResultOrder("ipv4first");
 import { promisify } from "node:util";
 import { Readable } from "node:stream";
 import { GoogleGenAI } from "@google/genai";
@@ -841,14 +845,44 @@ function verifyTelegramInitData(initData, botToken) {
   }
 }
 
-async function tgApi(method, payload = {}) {
-  if (!BOT_TOKEN) return { ok: false, description: "BOT_TOKEN not configured" };
-  const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
+function tgApi(method, payload = {}) {
+  if (!BOT_TOKEN) return Promise.resolve({ ok: false, description: "BOT_TOKEN not configured" });
+  const body = JSON.stringify(payload);
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      {
+        hostname: "api.telegram.org",
+        port: 443,
+        path: `/bot${BOT_TOKEN}/${method}`,
+        method: "POST",
+        family: 4,
+        timeout: 15000,
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(body),
+        },
+      },
+      (res) => {
+        let raw = "";
+        res.on("data", (ch) => {
+          raw += ch;
+        });
+        res.on("end", () => {
+          try {
+            resolve(JSON.parse(raw));
+          } catch {
+            resolve({ ok: false, description: raw || `HTTP ${res.statusCode}` });
+          }
+        });
+      }
+    );
+    req.on("timeout", () => {
+      req.destroy(new Error("Telegram API timeout (15s)"));
+    });
+    req.on("error", reject);
+    req.write(body);
+    req.end();
   });
-  return res.json();
 }
 
 async function isChannelMember(userId) {
@@ -1109,14 +1143,18 @@ app.post("/api/credits/consume", async (req, res) => {
 });
 
 app.get("/api/tg/setup", async (req, res) => {
-  if (!BOT_TOKEN) return res.status(400).json({ error: "BOT_TOKEN не задан на Render" });
-  const expected = getWebhookSecret();
-  if (String(req.query.secret || "") !== expected) {
-    return res.status(403).json({ error: "Неверный secret" });
+  try {
+    if (!BOT_TOKEN) return res.status(400).json({ error: "BOT_TOKEN не задан на Render" });
+    const expected = getWebhookSecret();
+    if (String(req.query.secret || "") !== expected) {
+      return res.status(403).json({ error: "Неверный secret" });
+    }
+    const hookUrl = `https://dubclip-api.onrender.com/api/tg/webhook/${expected}`;
+    const resp = await tgApi("setWebhook", { url: hookUrl });
+    res.json({ ok: true, webhookSet: resp?.ok, hookUrl });
+  } catch (err) {
+    res.status(502).json({ error: err?.message || String(err) });
   }
-  const hookUrl = `https://dubclip-api.onrender.com/api/tg/webhook/${expected}`;
-  const resp = await tgApi("setWebhook", { url: hookUrl });
-  res.json({ ok: true, webhookSet: resp?.ok, hookUrl });
 });
 
 app.post("/api/tg/webhook/:secret", (req, res) => {
@@ -1132,4 +1170,13 @@ app.post("/api/tg/webhook/:secret", (req, res) => {
 
 app.listen(PORT, () => {
   console.log(`ClipFarm API listening on http://localhost:${PORT}`);
+  if (BOT_TOKEN && (process.env.RENDER || process.env.AUTO_SET_WEBHOOK !== "0")) {
+    const expected = getWebhookSecret();
+    if (expected) {
+      const hookUrl = `https://dubclip-api.onrender.com/api/tg/webhook/${expected}`;
+      tgApi("setWebhook", { url: hookUrl })
+        .then((r) => console.log("TG webhook registered:", r?.ok, r?.description || ""))
+        .catch((err) => console.error("TG webhook register failed:", err?.message || err));
+    }
+  }
 });
