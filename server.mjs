@@ -891,6 +891,42 @@ async function sendInvoiceForPlan(chatId, userId, planKey) {
   });
 }
 
+async function sendMainMenu(chatId, user) {
+  await tgApi("sendMessage", {
+    chat_id: chatId,
+    text:
+      "ClipFarm — студия нарезки топ-клипов Twitch в TikTok / Shorts 9:16:\n" +
+      "• Вебка сверху + игра снизу\n" +
+      "• 5 неоновых залипалок + русские субтитры\n" +
+      `• Твой баланс PRO: ${user.credits} рол.`,
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: "Запустить ClipFarm", web_app: { url: WEBAPP_URL } }],
+        [
+          { text: "PRO без знака ⭐", callback_data: "buy_menu" },
+          { text: "База выплат 2026", callback_data: "guide" },
+        ],
+        [{ text: "+3 PRO за друга", callback_data: "ref" }],
+      ],
+    },
+  });
+}
+
+async function sendSubscribeGate(chatId) {
+  const ch = REQUIRED_CHANNEL.replace(/^@/, "");
+  const chUrl = `https://t.me/${ch}`;
+  await tgApi("sendMessage", {
+    chat_id: chatId,
+    text: `Чтобы открыть ClipFarm и нарезать топ-клипы Twitch 9:16, подпишись на канал ${REQUIRED_CHANNEL} и нажми кнопку проверки ниже:`,
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: `Подписаться на ${REQUIRED_CHANNEL}`, url: chUrl }],
+        [{ text: "Я подписался — проверить", callback_data: "check_sub" }],
+      ],
+    },
+  });
+}
+
 async function handleTgUpdate(update) {
   if (update.pre_checkout_query) {
     await tgApi("answerPreCheckoutQuery", {
@@ -904,6 +940,25 @@ async function handleTgUpdate(update) {
     const cb = update.callback_query;
     const chatId = cb.message?.chat?.id;
     const data = cb.data || "";
+
+    if (data === "check_sub") {
+      const ok = await isChannelMember(cb.from.id);
+      if (!ok) {
+        await tgApi("answerCallbackQuery", {
+          callback_query_id: cb.id,
+          show_alert: true,
+          text: `Сначала подпишись на ${REQUIRED_CHANNEL}`,
+        });
+        return;
+      }
+      await tgApi("answerCallbackQuery", { callback_query_id: cb.id });
+      if (chatId) {
+        const { user } = await getOrCreateUser(cb.from.id);
+        await sendMainMenu(chatId, user);
+      }
+      return;
+    }
+
     await tgApi("answerCallbackQuery", { callback_query_id: cb.id });
     if (!chatId) return;
 
@@ -993,10 +1048,7 @@ async function handleTgUpdate(update) {
     }
 
     if (!(await isChannelMember(userId))) {
-      await tgApi("sendMessage", {
-        chat_id: chatId,
-        text: `Подпишись на канал ${REQUIRED_CHANNEL}, чтобы открыть ClipFarm и получить доступ к нарезкам 9:16, затем нажми /start снова.`,
-      });
+      await sendSubscribeGate(chatId);
       return;
     }
 
@@ -1007,24 +1059,7 @@ async function handleTgUpdate(update) {
       }
     }
 
-    await tgApi("sendMessage", {
-      chat_id: chatId,
-      text:
-        "ClipFarm — студия нарезки топ-клипов Twitch в TikTok / Shorts 9:16:\n" +
-        "• Вебка сверху + игра снизу\n" +
-        "• 5 неоновых залипалок + русские субтитры\n" +
-        `• Твой баланс PRO: ${user.credits} рол.`,
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "Запустить ClipFarm", web_app: { url: WEBAPP_URL } }],
-          [
-            { text: "PRO без знака ⭐", callback_data: "buy_menu" },
-            { text: "База выплат 2026", callback_data: "guide" },
-          ],
-          [{ text: "+3 PRO за друга", callback_data: "ref" }],
-        ],
-      },
-    });
+    await sendMainMenu(chatId, user);
   }
 }
 
