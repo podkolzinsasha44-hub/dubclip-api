@@ -6,6 +6,7 @@ import path from "node:path";
 import fs from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { Readable } from "node:stream";
 import { GoogleGenAI } from "@google/genai";
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 
@@ -532,6 +533,149 @@ app.post("/api/process", async (req, res) => {
     res.status(500).json({
       error: `Ошибка обработки: ${err?.message || String(err)}`,
     });
+  }
+});
+
+const TWITCH_GQL_URL = "https://gql.twitch.tv/gql";
+const TWITCH_CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko";
+const TWITCH_PERIODS = new Set(["LAST_DAY", "LAST_WEEK", "LAST_MONTH", "ALL_TIME"]);
+
+app.get("/api/twitch/clips", async (req, res) => {
+  try {
+    const login = String(req.query.login || "").trim().toLowerCase();
+    if (!/^[a-z0-9_]{2,30}$/.test(login)) {
+      return res.status(400).json({ error: "Некорректный Twitch-ник (только латиница, цифры и _)" });
+    }
+    const rawPeriod = String(req.query.period || "LAST_WEEK").toUpperCase();
+    const period = TWITCH_PERIODS.has(rawPeriod) ? rawPeriod : "LAST_WEEK";
+    const limit = Math.min(20, Math.max(1, Number(req.query.limit) || 12));
+
+    const gqlRes = await fetch(TWITCH_GQL_URL, {
+      method: "POST",
+      headers: {
+        "Client-ID": TWITCH_CLIENT_ID,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        query: `query($login:String!,$limit:Int!){
+          user(login:$login){
+            displayName
+            profileImageURL(width:70)
+            clips(first:$limit,criteria:{filter:${period}}){
+              edges{
+                node{
+                  slug
+                  title
+                  viewCount
+                  durationSeconds
+                  createdAt
+                  thumbnailURL
+                  url
+                }
+              }
+            }
+          }
+        }`,
+        variables: { login, limit },
+      }),
+    });
+
+    if (!gqlRes.ok) {
+      return res.status(502).json({ error: `Twitch GQL вернул ${gqlRes.status}` });
+    }
+
+    const json = await gqlRes.json();
+    const user = json?.data?.user;
+    if (!user) {
+      return res.status(404).json({ error: `Канал "${login}" не найден на Twitch` });
+    }
+
+    const clips = (user.clips?.edges || [])
+      .map((e) => e?.node)
+      .filter(Boolean)
+      .map((c) => ({
+        slug: c.slug,
+        title: c.title || "Без названия",
+        viewCount: Number(c.viewCount) || 0,
+        durationSeconds: Number(c.durationSeconds) || 0,
+        createdAt: c.createdAt || "",
+        thumbnailURL: c.thumbnailURL || "",
+        url: c.url || `https://clips.twitch.tv/${c.slug}`,
+      }));
+
+    res.json({
+      ok: true,
+      login,
+      displayName: user.displayName || login,
+      avatarUrl: user.profileImageURL || "",
+      period,
+      clips,
+    });
+  } catch (err) {
+    res.status(500).json({ error: `Ошибка Twitch: ${err?.message || String(err)}` });
+  }
+});
+
+app.get("/api/twitch/video", async (req, res) => {
+  try {
+    const slug = String(req.query.slug || "").trim();
+    if (!/^[a-zA-Z0-9_-]{5,120}$/.test(slug)) {
+      return res.status(400).json({ error: "Некорректный slug клипа" });
+    }
+    const desiredQuality = String(req.query.quality || "720");
+
+    const gqlRes = await fetch(TWITCH_GQL_URL, {
+      method: "POST",
+      headers: {
+        "Client-ID": TWITCH_CLIENT_ID,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        query: `query($slug:ID!){
+          clip(slug:$slug){
+            slug
+            videoQualities{quality sourceURL}
+            playbackAccessToken(params:{platform:"web",playerType:"site"}){signature value}
+          }
+        }`,
+        variables: { slug },
+      }),
+    });
+
+    if (!gqlRes.ok) {
+      return res.status(502).json({ error: `Twitch GQL вернул ${gqlRes.status}` });
+    }
+
+    const json = await gqlRes.json();
+    const clip = json?.data?.clip;
+    if (!clip || !Array.isArray(clip.videoQualities) || clip.videoQualities.length === 0) {
+      return res.status(404).json({ error: "Видео клипа не найдено" });
+    }
+
+    const selected =
+      clip.videoQualities.find((q) => String(q.quality) === desiredQuality) ||
+      clip.videoQualities.find((q) => String(q.quality) === "480") ||
+      clip.videoQualities[0];
+
+    const sig = clip.playbackAccessToken?.signature || "";
+    const tok = encodeURIComponent(clip.playbackAccessToken?.value || "");
+    const mp4Url = `${selected.sourceURL}?sig=${sig}&token=${tok}`;
+
+    const upstream = await fetch(mp4Url);
+    if (!upstream.ok || !upstream.body) {
+      return res.status(502).json({ error: `Не удалось скачать MP4 (${upstream.status})` });
+    }
+
+    res.setHeader("Content-Type", "video/mp4");
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    const contentLength = upstream.headers.get("content-length");
+    if (contentLength) res.setHeader("Content-Length", contentLength);
+
+    Readable.fromWeb(upstream.body).pipe(res);
+  } catch (err) {
+    if (!res.headersSent) {
+      res.status(500).json({ error: `Ошибка стрима клипа: ${err?.message || String(err)}` });
+    }
   }
 });
 
