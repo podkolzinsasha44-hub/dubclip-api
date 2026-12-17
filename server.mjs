@@ -679,6 +679,44 @@ app.get("/api/twitch/video", async (req, res) => {
   }
 });
 
+const HF_ALLOWED_PREFIXES = [
+  "onnx-community/whisper-base/",
+  "onnx-community/whisper-tiny/",
+];
+
+app.get(/^\/api\/hf\/(.+)$/, async (req, res) => {
+  try {
+    const subpath = String(req.params[0] || "").replace(/^\/+/, "");
+    if (!HF_ALLOWED_PREFIXES.some((p) => subpath.startsWith(p))) {
+      return res.status(403).json({ error: "Модель не в белом списке" });
+    }
+
+    const upstream = await fetch(`https://huggingface.co/${subpath}`, {
+      redirect: "follow",
+      headers: { "User-Agent": "Mozilla/5.0" },
+    });
+
+    if (!upstream.ok || !upstream.body) {
+      return res.status(upstream.status || 502).json({
+        error: `HuggingFace вернул ${upstream.status}`,
+      });
+    }
+
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    const ct = upstream.headers.get("content-type");
+    if (ct) res.setHeader("Content-Type", ct);
+    const cl = upstream.headers.get("content-length");
+    if (cl) res.setHeader("Content-Length", cl);
+
+    Readable.fromWeb(upstream.body).pipe(res);
+  } catch (err) {
+    if (!res.headersSent) {
+      res.status(500).json({ error: `Ошибка прокси HF: ${err?.message || String(err)}` });
+    }
+  }
+});
+
 app.listen(PORT, () => {
   console.log(`DubClip API listening on http://localhost:${PORT}`);
 });
