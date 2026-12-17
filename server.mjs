@@ -1031,6 +1031,100 @@ const TOP_STREAMERS_MENU = [
   [{ text: "← Главное меню", callback_data: "main_menu" }],
 ];
 
+function createAuthToken(tgId) {
+  if (!BOT_TOKEN || !tgId) return "";
+  const id = String(tgId);
+  const sig = crypto
+    .createHmac("sha256", BOT_TOKEN)
+    .update(`cf_auth:${id}`)
+    .digest("hex")
+    .slice(0, 20);
+  return `${id}.${sig}`;
+}
+
+function verifyAuthToken(token) {
+  if (!token || !BOT_TOKEN) return null;
+  const parts = String(token).trim().split(".");
+  if (parts.length !== 2) return null;
+  const [id, sig] = parts;
+  if (!/^\d+$/.test(id) || !/^[a-f0-9]{20}$/i.test(sig)) return null;
+  const expected = crypto
+    .createHmac("sha256", BOT_TOKEN)
+    .update(`cf_auth:${id}`)
+    .digest("hex")
+    .slice(0, 20);
+  try {
+    if (!crypto.timingSafeEqual(Buffer.from(sig.toLowerCase()), Buffer.from(expected))) {
+      return null;
+    }
+    return { id: Number(id) };
+  } catch {
+    return null;
+  }
+}
+
+function resolveRequestUser(req) {
+  const initData = String(req.headers["x-telegram-init-data"] || "");
+  const tgUser = verifyTelegramInitData(initData, BOT_TOKEN);
+  if (tgUser?.id) return tgUser;
+  const authToken = String(req.headers["x-clipfarm-token"] || "");
+  return verifyAuthToken(authToken);
+}
+
+function buildCabinetUrl(tgId) {
+  const base = WEBAPP_URL.replace(/\/$/, "");
+  const token = createAuthToken(tgId);
+  return token ? `${base}/?key=${encodeURIComponent(token)}` : `${base}/`;
+}
+
+async function sendWelcomeCard(chatId, fromUser, user) {
+  const cabinetUrl = buildCabinetUrl(fromUser.id);
+  const displayName = escapeHtml(fromUser.first_name || fromUser.username || "друг");
+  const bannerUrl = `${WEBAPP_URL.replace(/\/$/, "")}/bot-banner.png`;
+  const caption =
+    `Приветствуем тебя, <b>${displayName}</b>! 👑\n\n` +
+    `<b>ClipFarm</b> — быстрая студия нарезки топ-клипов Twitch в TikTok / Shorts 9:16, которая работает в РФ без VPN и за 0₽.\n\n` +
+    `<a href="${cabinetUrl}">Ваш личный кабинет</a> — здесь студия, режим Вебка+Игра, 5 залипалок, ИИ-фильтр 18+ и баланс PRO.\n` +
+    `Ссылка постоянная и входит без пароля. Откройте её и добавьте в закладки браузера.\n\n` +
+    `• Первый ролик соберётся за 30 секунд.\n` +
+    `• Баланс: <b>${user.credits || 0} PRO</b> · Рефералов: <b>${user.referrals || 0}</b>\n\n` +
+    `🔐 Эта ссылка — ключ от вашего аккаунта. Никому её не пересылайте, даже в поддержку: поддержка никогда её не попросит.\n\n` +
+    `Потеряли ссылку? Напишите боту любое сообщение, и она придёт снова.`;
+
+  const replyMarkup = {
+    inline_keyboard: [
+      [{ text: "Открыть личный кабинет", url: cabinetUrl }],
+      [{ text: "Открыть внутри Telegram", web_app: { url: cabinetUrl } }],
+      [
+        { text: "Топ-клипы дня", callback_data: "top_menu" },
+        { text: "Тарифы PRO ⭐", callback_data: "buy_menu" },
+      ],
+      [
+        { text: "База выплат 2026", callback_data: "guide" },
+        { text: "+3 PRO за друга", callback_data: "ref" },
+      ],
+    ],
+  };
+
+  const photoRes = await tgApi("sendPhoto", {
+    chat_id: chatId,
+    photo: bannerUrl,
+    caption,
+    parse_mode: "HTML",
+    reply_markup: replyMarkup,
+  });
+
+  if (!photoRes?.ok) {
+    await tgApi("sendMessage", {
+      chat_id: chatId,
+      text: caption,
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+      reply_markup: replyMarkup,
+    });
+  }
+}
+
 async function sendMainMenu(chatId, user, messageId = null) {
   const tier = (user.credits || 0) > 0 ? "PRO" : "Free";
   const text =
@@ -1187,7 +1281,8 @@ async function handleTgUpdate(update) {
   if (update.callback_query) {
     const cb = update.callback_query;
     const chatId = cb.message?.chat?.id;
-    const messageId = cb.message?.message_id;
+    const hasPhoto = Boolean(cb.message?.photo);
+    const messageId = hasPhoto ? null : cb.message?.message_id;
     const data = cb.data || "";
 
     if (data === "check_sub") {
@@ -1203,7 +1298,7 @@ async function handleTgUpdate(update) {
       await tgApi("answerCallbackQuery", { callback_query_id: cb.id });
       if (chatId) {
         const { user } = await getOrCreateUser(cb.from.id);
-        await sendMainMenu(chatId, user, messageId);
+        await sendWelcomeCard(chatId, cb.from, user);
       }
       return;
     }
@@ -1213,6 +1308,9 @@ async function handleTgUpdate(update) {
 
     if (data === "main_menu") {
       const { user } = await getOrCreateUser(cb.from.id);
+      if (hasPhoto || !messageId) {
+        return sendWelcomeCard(chatId, cb.from, user);
+      }
       return sendMainMenu(chatId, user, messageId);
     }
     if (data === "buy_menu") return sendPlansMenu(chatId, messageId);
@@ -1340,13 +1438,21 @@ async function handleTgUpdate(update) {
       }
     }
 
-    await sendMainMenu(chatId, user);
+    await sendWelcomeCard(chatId, msg.from, user);
+    return;
   }
+
+  // Any other message from user -> resend permanent cabinet card
+  if (!(await isChannelMember(userId))) {
+    await sendSubscribeGate(chatId);
+    return;
+  }
+  const { user } = await getOrCreateUser(userId);
+  await sendWelcomeCard(chatId, msg.from, user);
 }
 
 app.get("/api/me", async (req, res) => {
-  const initData = String(req.headers["x-telegram-init-data"] || "");
-  const tgUser = verifyTelegramInitData(initData, BOT_TOKEN);
+  const tgUser = resolveRequestUser(req);
   if (!tgUser?.id) {
     return res.json({
       ok: true,
@@ -1370,10 +1476,9 @@ app.get("/api/me", async (req, res) => {
 });
 
 app.post("/api/credits/consume", async (req, res) => {
-  const initData = String(req.headers["x-telegram-init-data"] || "");
-  const tgUser = verifyTelegramInitData(initData, BOT_TOKEN);
+  const tgUser = resolveRequestUser(req);
   if (!tgUser?.id) {
-    return res.status(401).json({ error: "Только для пользователей Telegram Mini App" });
+    return res.status(401).json({ error: "Только для авторизованных пользователей ClipFarm" });
   }
   const { users, user } = await getOrCreateUser(tgUser.id);
   if ((user.credits || 0) <= 0) {
