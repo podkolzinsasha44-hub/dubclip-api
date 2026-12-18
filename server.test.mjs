@@ -124,6 +124,12 @@ describe("Security primitives", () => {
     assert.equal(validateAllowedHttpsUrl("https://user:pass@static-cdn.jtvnw.net/a.jpg", allowed).ok, false);
     assert.equal(validateAllowedHttpsUrl("https://static-cdn.jtvnw.net:8443/a.jpg", allowed).ok, false);
     assert.equal(validateAllowedHttpsUrl("https://evil-twitch.tv/a.mp4", allowed).ok, false);
+    assert.equal(
+      validateAllowedHttpsUrl("https://dgeft87wbj63p.cloudfront.net/vod/index.m3u8", {
+        hostSuffixes: ["cloudfront.net"],
+      }).ok,
+      true,
+    );
   });
 
   it("encryptSecret / decryptSecret protects tokens with AES-256-GCM", () => {

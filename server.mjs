@@ -1511,7 +1511,15 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
   }
 });
 
-const VOD_ALLOWED_SUFFIXES = ["twitch.tv", "cloudfront.net", "jtvnw.net", "ttvnw.net"];
+const VOD_ALLOWED_SUFFIXES = [
+  "twitch.tv",
+  "cloudfront.net",
+  "jtvnw.net",
+  "ttvnw.net",
+  "twitchcdn.net",
+  "akamaized.net",
+  "fastly.net",
+];
 const MAX_VOD_SEG_BYTES = 40 * 1024 * 1024;
 
 app.get("/api/twitch/vod/:id/segment", mediaProxyLimiter, async (req, res) => {
@@ -1556,7 +1564,7 @@ app.get("/api/twitch/vod/:id/segment", mediaProxyLimiter, async (req, res) => {
       return res.status(404).json({ error: "Не найден поток 720p для этой записи" });
     }
 
-    const varCheck = validateAllowedHttpsUrl(variantUrl, { allowedSuffixes: VOD_ALLOWED_SUFFIXES });
+    const varCheck = validateAllowedHttpsUrl(variantUrl, { hostSuffixes: VOD_ALLOWED_SUFFIXES });
     if (!varCheck.ok) {
       return res.status(403).json({ error: `Хост потока не разрешён: ${varCheck.reason}` });
     }
@@ -1595,7 +1603,7 @@ app.get("/api/twitch/vod/:id/segment", mediaProxyLimiter, async (req, res) => {
       const batch = picked.slice(i, i + 3);
       const bufs = await Promise.all(
         batch.map(async (seg) => {
-          const sCheck = validateAllowedHttpsUrl(seg.url, { allowedSuffixes: VOD_ALLOWED_SUFFIXES });
+          const sCheck = validateAllowedHttpsUrl(seg.url, { hostSuffixes: VOD_ALLOWED_SUFFIXES });
           if (!sCheck.ok) throw new Error(`Хост сегмента не разрешён: ${sCheck.reason}`);
           const sRes = await fetch(sCheck.url, { signal: controller.signal });
           if (!sRes.ok) throw new Error(`Segment ${sRes.status}`);
