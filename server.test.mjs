@@ -15,6 +15,7 @@ import {
   decryptSecret,
   encryptSecret,
   isSafeMp4Buffer,
+  parseHttpByteRange,
   sanitizeMp4Filename,
   timingSafeEqualStr,
   validateAllowedHttpsUrl,
@@ -128,6 +129,17 @@ describe("Security primitives", () => {
     assert.equal(decryptSecret(enc, "wrong-secret"), "");
     // Backward compatibility with legacy plaintext
     assert.equal(decryptSecret("legacy_plain_tok", "super-secret"), "legacy_plain_tok");
+  });
+
+  it("parseHttpByteRange supports start-end, open-end, RFC 9110 suffix (-N), and rejects malformed", () => {
+    assert.deepEqual(parseHttpByteRange("bytes=0-31", 100), { ok: true, start: 0, end: 31 });
+    assert.deepEqual(parseHttpByteRange("bytes=50-", 100), { ok: true, start: 50, end: 99 });
+    assert.deepEqual(parseHttpByteRange("bytes=-25", 100), { ok: true, start: 75, end: 99 });
+    assert.deepEqual(parseHttpByteRange("bytes=-500", 100), { ok: true, start: 0, end: 99 });
+    assert.deepEqual(parseHttpByteRange("bytes=-", 100), { ok: false });
+    assert.deepEqual(parseHttpByteRange("bytes=-0", 100), { ok: false });
+    assert.deepEqual(parseHttpByteRange("bytes=200-300", 100), { ok: false });
+    assert.deepEqual(parseHttpByteRange("bytes=50-10", 100), { ok: false });
   });
 
   it("createTtlCache bounds memory and expires stale entries", async () => {
@@ -358,10 +370,62 @@ describe("HTTP Endpoints, CORS, Headers, Credits & iOS MP4 Export", () => {
     assert.equal(partBuf.length, 32);
     assert.equal(partBuf.equals(mp4.subarray(0, 32)), true);
 
+    // Suffix byte range (bytes=-32, critical for iOS AVPlayer / CoreMedia moov probing)
+    const suffixRes = await fetch(`${baseUrl}${dlUrl.pathname}${dlUrl.search}`, {
+      headers: { Range: "bytes=-32" },
+    });
+    assert.equal(suffixRes.status, 206);
+    assert.equal(suffixRes.headers.get("content-range"), `bytes ${mp4.length - 32}-${mp4.length - 1}/${mp4.length}`);
+    const tailBuf = Buffer.from(await suffixRes.arrayBuffer());
+    assert.equal(tailBuf.length, 32);
+    assert.equal(tailBuf.equals(mp4.subarray(mp4.length - 32)), true);
+
+    // Invalid empty range rejected with 416
+    const badRangeRes = await fetch(`${baseUrl}${dlUrl.pathname}${dlUrl.search}`, {
+      headers: { Range: "bytes=-" },
+    });
+    assert.equal(badRangeRes.status, 416);
+
+    // HEAD probe returns headers with empty body
+    const headRes = await fetch(`${baseUrl}${dlUrl.pathname}${dlUrl.search}`, { method: "HEAD" });
+    assert.equal(headRes.status, 200);
+    assert.equal(headRes.headers.get("content-length"), String(mp4.length));
+    assert.equal(headRes.headers.get("accept-ranges"), "bytes");
+    assert.equal((await headRes.arrayBuffer()).byteLength, 0);
+
+    // Unauthenticated DoS attempt with exp=1 & bad sig MUST NOT evict the valid file
+    const dosRes = await fetch(`${baseUrl}${dlUrl.pathname}?exp=1&sig=deadbeefdeadbeefdeadbeef`);
+    assert.equal(dosRes.status, 404);
+    const stillAliveRes = await fetch(`${baseUrl}${dlUrl.pathname}${dlUrl.search}`, { method: "HEAD" });
+    assert.equal(stillAliveRes.status, 200);
+
     // Tampered signature rejected
     const tampered = `${baseUrl}${dlUrl.pathname}?exp=${dlUrl.searchParams.get("exp")}&sig=deadbeefdeadbeefdeadbeef`;
     const tamRes = await fetch(tampered);
     assert.equal(tamRes.status, 404);
+  });
+
+  it("TikTok OAuth account disconnect enforces auth and deletes connected account", async () => {
+    const unauthDel = await fetch(`${baseUrl}/api/tiktok/accounts/open_test_1`, { method: "DELETE" });
+    assert.equal(unauthDel.status, 401);
+
+    const users = await loadUsers();
+    users["4001"] = {
+      plan: "free",
+      credits: 0,
+      referrals: 0,
+      tiktokAccounts: [{ openId: "open_test_1", displayName: "Demo", username: "demo_tt" }],
+      createdAt: Date.now(),
+    };
+    await saveUsers(users);
+    const tok = createAuthToken(4001);
+
+    const delRes = await fetch(`${baseUrl}/api/tiktok/accounts/open_test_1`, {
+      method: "DELETE",
+      headers: { "X-ClipFarm-Token": tok },
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal((await loadUsers())["4001"].tiktokAccounts.length, 0);
   });
 
   it("TikTok OAuth status reports unconfigured cleanly when env keys are absent", async () => {

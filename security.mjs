@@ -304,14 +304,17 @@ export function createExportStore({
   async function get(id, expRaw, sig) {
     if (!/^[a-f0-9]{24}$/.test(String(id || ""))) return null;
     const exp = Number(expRaw);
-    if (!Number.isFinite(exp) || Date.now() > exp) {
+    if (!Number.isFinite(exp) || exp <= 0) return null;
+    // Always verify HMAC signature BEFORE checking expiry or mutating state
+    const expected = sign(id, exp);
+    if (!timingSafeEqualStr(sig, expected)) return null;
+
+    const rec = records.get(id);
+    if (!rec) return null;
+    if (Date.now() > rec.exp || Date.now() > exp) {
       await removeRecord(id);
       return null;
     }
-    const expected = sign(id, exp);
-    if (!timingSafeEqualStr(sig, expected)) return null;
-    const rec = records.get(id);
-    if (!rec) return null;
     try {
       await fs.access(rec.filePath);
       return rec;
@@ -322,6 +325,37 @@ export function createExportStore({
   }
 
   return { put, get, cleanup, removeRecord, getStats: () => ({ count: records.size, totalBytes }) };
+}
+
+/**
+ * RFC 9110 single byte-range parser supporting `start-end`, `start-`, and `-suffix` (used by iOS AVPlayer).
+ * Returns `{ ok: true, start, end }` or `{ ok: false }` (416 Range Not Satisfiable).
+ */
+export function parseHttpByteRange(rangeHeader, fileSize) {
+  if (!Number.isFinite(fileSize) || fileSize <= 0) return { ok: false };
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader || "").trim());
+  if (!m) return { ok: false };
+  const rawStart = m[1];
+  const rawEnd = m[2];
+  if (!rawStart && !rawEnd) return { ok: false };
+
+  let start;
+  let end;
+  if (!rawStart) {
+    // Suffix byte range: bytes=-N (last N bytes)
+    const suffixLen = Number(rawEnd);
+    if (!Number.isFinite(suffixLen) || suffixLen <= 0) return { ok: false };
+    start = Math.max(0, fileSize - suffixLen);
+    end = fileSize - 1;
+  } else {
+    start = Number(rawStart);
+    end = rawEnd ? Math.min(fileSize - 1, Number(rawEnd)) : fileSize - 1;
+  }
+
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= fileSize || end < start) {
+    return { ok: false };
+  }
+  return { ok: true, start, end };
 }
 
 /**

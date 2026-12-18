@@ -18,6 +18,7 @@ import {
   decryptSecret,
   encryptSecret,
   isSafeMp4Buffer,
+  parseHttpByteRange,
   sanitizeMp4Filename,
   securityHeadersMiddleware,
   timingSafeEqualStr,
@@ -918,7 +919,19 @@ app.get("/api/twitch/thumb", mediaProxyLimiter, async (req, res) => {
     res.setHeader("Cache-Control", "public, max-age=86400");
     res.setHeader("Content-Type", ct);
     const stream = Readable.fromWeb(upstream.body);
-    stream.on("error", () => {});
+    let streamedBytes = 0;
+    stream.on("data", (chunk) => {
+      streamedBytes += chunk.length;
+      if (streamedBytes > MAX_THUMB_BYTES) {
+        controller.abort();
+        stream.destroy();
+        if (!res.writableEnded) res.end();
+      }
+    });
+    stream.on("error", () => {
+      if (!res.writableEnded) res.end();
+    });
+    res.on("close", () => stream.destroy());
     stream.pipe(res);
   } catch (err) {
     if (!res.headersSent) {
@@ -1050,11 +1063,8 @@ app.get(/^\/api\/hf\/(.+)$/, mediaProxyLimiter, async (req, res) => {
   try {
     const subpath = String(req.params[0] || "").replace(/^\/+/, "");
     if (
+      !/^[a-zA-Z0-9._/-]+$/.test(subpath) ||
       subpath.includes("..") ||
-      subpath.includes("\\") ||
-      subpath.includes("%2e") ||
-      subpath.includes("%2E") ||
-      subpath.includes("?") ||
       !HF_ALLOWED_PREFIXES.some((p) => subpath.startsWith(p))
     ) {
       return res.status(403).json({ error: "Модель не в белом списке" });
@@ -1129,7 +1139,7 @@ async function loadUsers() {
 
 async function saveUsers(users) {
   usersCache = users;
-  const tmpFile = `${USERS_FILE}.${process.pid}.${Date.now()}.tmp`;
+  const tmpFile = `${USERS_FILE}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString("hex")}.tmp`;
   try {
     await fs.writeFile(tmpFile, JSON.stringify(users), "utf8");
     await fs.rename(tmpFile, USERS_FILE);
@@ -1882,10 +1892,17 @@ async function handleTgUpdate(update) {
     return;
   }
 
-  // Any other message from user -> resend permanent cabinet card
+  // Any other message from user -> resend permanent cabinet card (and award pending referral if subscribed)
   if (!(await isChannelMember(userId))) {
     await sendSubscribeGate(chatId);
     return;
+  }
+  const pendingRefRes = await tryAwardReferral(userId);
+  if (pendingRefRes.awarded) {
+    await tgApi("sendMessage", {
+      chat_id: pendingRefRes.refId,
+      text: `По твоей ссылке друг подтвердил подписку! Начислено +3 PRO-ролика (баланс: ${pendingRefRes.referrerCredits}).`,
+    });
   }
   const { user } = await getOrCreateUser(userId);
   await sendWelcomeCard(chatId, msg.from, user);
@@ -2020,28 +2037,38 @@ app.get("/api/export/file/:id", async (req, res) => {
     res.setHeader("X-Robots-Tag", "noindex, nofollow");
     res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
 
+    const pipeFileStream = (opts) => {
+      const stream = createReadStream(rec.filePath, opts);
+      stream.on("error", () => {
+        if (!res.headersSent) {
+          res.status(404).json({ error: "Файл экспорта больше недоступен" });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      });
+      res.on("close", () => stream.destroy());
+      stream.pipe(res);
+    };
+
     const rangeHeader = req.headers.range;
     if (rangeHeader) {
-      const m = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader).trim());
-      if (!m) {
+      const parsedRange = parseHttpByteRange(rangeHeader, fileSize);
+      if (!parsedRange.ok) {
         res.setHeader("Content-Range", `bytes */${fileSize}`);
         return res.status(416).end();
       }
-      const start = m[1] ? Number(m[1]) : 0;
-      const end = m[2] ? Math.min(fileSize - 1, Number(m[2])) : fileSize - 1;
-      if (start < 0 || start >= fileSize || end < start) {
-        res.setHeader("Content-Range", `bytes */${fileSize}`);
-        return res.status(416).end();
-      }
+      const { start, end } = parsedRange;
       res.status(206);
       res.setHeader("Content-Range", `bytes ${start}-${end}/${fileSize}`);
       res.setHeader("Content-Length", String(end - start + 1));
-      return createReadStream(rec.filePath, { start, end }).pipe(res);
+      if (req.method === "HEAD") return res.end();
+      return pipeFileStream({ start, end });
     }
 
     res.status(200);
     res.setHeader("Content-Length", String(fileSize));
-    return createReadStream(rec.filePath).pipe(res);
+    if (req.method === "HEAD") return res.end();
+    return pipeFileStream();
   } catch (err) {
     if (!res.headersSent) {
       res.status(500).json({ error: err?.message || "Ошибка отдачи файла" });
@@ -2243,6 +2270,53 @@ app.delete("/api/tiktok/accounts/:openId", async (req, res) => {
   res.json({ ok: true });
 });
 
+const TIKTOK_UPLOAD_SUFFIXES = ["tiktokapis.com", "tiktokcdn.com", "tiktokv.com", "tiktok.com", "byteoversea.com", "ibytedtos.com"];
+
+async function getValidTikTokAccessToken(tgId, acc) {
+  const currentToken = decryptSecret(acc.accessToken, EXPORT_SIGNING_SECRET);
+  const needsRefresh = acc.expiresAt && Date.now() > acc.expiresAt - 60_000;
+  if (currentToken && !needsRefresh) return currentToken;
+
+  const refreshToken = decryptSecret(acc.refreshToken || "", EXPORT_SIGNING_SECRET);
+  if (!refreshToken || !TIKTOK_CLIENT_KEY || !TIKTOK_CLIENT_SECRET) {
+    return currentToken;
+  }
+
+  try {
+    const refreshRes = await fetch("https://open.tiktokapis.com/v2/oauth/token/", {
+      method: "POST",
+      signal: AbortSignal.timeout(15_000),
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_key: TIKTOK_CLIENT_KEY,
+        client_secret: TIKTOK_CLIENT_SECRET,
+        grant_type: "refresh_token",
+        refresh_token: refreshToken,
+      }),
+    });
+    const refreshJson = await refreshRes.json();
+    if (!refreshRes.ok || !refreshJson?.access_token) {
+      return currentToken;
+    }
+
+    await userStateQueue(async () => {
+      const { users, user } = await getOrCreateUser(tgId);
+      const target = (user.tiktokAccounts || []).find((a) => a.openId === acc.openId);
+      if (target) {
+        target.accessToken = encryptSecret(refreshJson.access_token, EXPORT_SIGNING_SECRET);
+        if (refreshJson.refresh_token) {
+          target.refreshToken = encryptSecret(refreshJson.refresh_token, EXPORT_SIGNING_SECRET);
+        }
+        target.expiresAt = Date.now() + (Number(refreshJson.expires_in) || 86400) * 1000;
+        await saveUsers(users);
+      }
+    });
+    return refreshJson.access_token;
+  } catch {
+    return currentToken;
+  }
+}
+
 app.post("/api/tiktok/publish", exportLimiter, rawMp4Middleware, async (req, res) => {
   try {
     const tgUser = resolveRequestUser(req);
@@ -2297,7 +2371,7 @@ app.post("/api/tiktok/publish", exportLimiter, rawMp4Middleware, async (req, res
           },
         };
 
-    const accessToken = decryptSecret(acc.accessToken, EXPORT_SIGNING_SECRET);
+    const accessToken = await getValidTikTokAccessToken(tgUser.id, acc);
     if (!accessToken) {
       return res.status(401).json({ error: "Токен TikTok недействителен — переподключите аккаунт" });
     }
@@ -2320,8 +2394,15 @@ app.post("/api/tiktok/publish", exportLimiter, rawMp4Middleware, async (req, res
       });
     }
 
-    const putRes = await fetch(uploadUrl, {
+    const uploadCheck = validateAllowedHttpsUrl(uploadUrl, { hostSuffixes: TIKTOK_UPLOAD_SUFFIXES });
+    if (!uploadCheck.ok) {
+      return res.status(502).json({ error: `Недопустимый URL загрузки TikTok: ${uploadCheck.reason}` });
+    }
+
+    const putRes = await fetch(uploadCheck.url, {
       method: "PUT",
+      redirect: "error",
+      signal: AbortSignal.timeout(45_000),
       headers: {
         "Content-Type": "video/mp4",
         "Content-Length": String(buf.length),
