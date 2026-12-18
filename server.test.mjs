@@ -586,6 +586,7 @@ describe("Release 4.6", () => {
 
     assert.equal((await fetch(baseUrl + "/api/twitch/vods?login=bad!nick")).status, 400);
     assert.equal((await fetch(baseUrl + "/api/twitch/vod/abc/analyze")).status, 400);
+    assert.equal((await fetch(baseUrl + "/api/twitch/vod/abc/segment")).status, 400);
     const { saveVodAnalysis } = await import("./store.mjs");
     await saveVodAnalysis("9999999", "buster", {
       vod: { id: "9999999", title: "Test Stream", lengthSeconds: 3600 },

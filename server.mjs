@@ -1437,6 +1437,125 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
   }
 });
 
+const VOD_ALLOWED_SUFFIXES = ["twitch.tv", "cloudfront.net", "jtvnw.net", "ttvnw.net"];
+const MAX_VOD_SEG_BYTES = 25 * 1024 * 1024;
+
+app.get("/api/twitch/vod/:id/segment", mediaProxyLimiter, async (req, res) => {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 45_000);
+  req.on("close", () => controller.abort());
+  try {
+    const vodId = String(req.params.id || "").trim();
+    if (!/^\d{6,16}$/.test(vodId)) {
+      return res.status(400).json({ error: "Некорректный ID трансляции Twitch" });
+    }
+    const start = Math.max(0, Math.floor(Number(req.query.start) || 0));
+    const duration = Math.min(65, Math.max(15, Math.floor(Number(req.query.duration) || 55)));
+
+    const tokRes = await fetch(TWITCH_GQL_URL, {
+      method: "POST",
+      signal: controller.signal,
+      headers: { "Client-ID": TWITCH_CLIENT_ID, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        query:
+          'query($id:ID!){ videoPlaybackAccessToken(id:$id,params:{platform:"web",playerBackend:"mediaplayer",playerType:"site"}){ value signature } }',
+        variables: { id: vodId },
+      }),
+    });
+    if (!tokRes.ok) throw new Error(`Twitch token ${tokRes.status}`);
+    const tokJson = await tokRes.json();
+    const tok = tokJson?.data?.videoPlaybackAccessToken;
+    if (!tok?.value || !tok?.signature) {
+      return res.status(404).json({ error: "Доступ к этой записи закрыт автором (только для подписчиков или удалена)" });
+    }
+
+    const usherUrl = `https://usher.ttvnw.net/vod/${vodId}.m3u8?nauth=${encodeURIComponent(tok.value)}&nauthsig=${encodeURIComponent(tok.signature)}&allow_source=true&player=twitchweb`;
+    const mRes = await fetch(usherUrl, { signal: controller.signal });
+    if (!mRes.ok) throw new Error(`Usher ${mRes.status}`);
+    const mText = await mRes.text();
+    const lines = mText.split(/\r?\n/).map((l) => l.trim());
+    const variantUrl =
+      lines.find((l) => l.startsWith("https://") && /720p/i.test(l)) ||
+      lines.find((l) => l.startsWith("https://") && /chunked/i.test(l)) ||
+      lines.find((l) => l.startsWith("https://"));
+    if (!variantUrl) {
+      return res.status(404).json({ error: "Не найден поток 720p для этой записи" });
+    }
+
+    const varCheck = validateAllowedHttpsUrl(variantUrl, { allowedSuffixes: VOD_ALLOWED_SUFFIXES });
+    if (!varCheck.ok) {
+      return res.status(403).json({ error: `Хост потока не разрешён: ${varCheck.reason}` });
+    }
+
+    const pRes = await fetch(varCheck.url, { signal: controller.signal });
+    if (!pRes.ok) throw new Error(`Playlist ${pRes.status}`);
+    const pLines = (await pRes.text()).split(/\r?\n/).map((l) => l.trim());
+
+    const segments = [];
+    let accTime = 0;
+    let pendingDur = 0;
+    for (const l of pLines) {
+      if (l.startsWith("#EXTINF:")) {
+        pendingDur = Number(l.slice(8).split(",")[0]) || 10;
+      } else if (l && !l.startsWith("#")) {
+        const segDur = pendingDur || 10;
+        const absUrl = new URL(l, varCheck.url).href;
+        segments.push({ start: accTime, end: accTime + segDur, dur: segDur, url: absUrl });
+        accTime += segDur;
+        pendingDur = 0;
+      }
+    }
+
+    const targetEnd = start + duration;
+    const picked = segments.filter((s) => s.end > start && s.start < targetEnd);
+    if (!picked.length) {
+      return res.status(404).json({ error: "Указанный таймкод выходит за пределы записи" });
+    }
+
+    const actualStart = picked[0].start;
+    let actualDuration = 0;
+    const chunks = [];
+    let totalBytes = 0;
+
+    for (let i = 0; i < picked.length; i += 3) {
+      const batch = picked.slice(i, i + 3);
+      const bufs = await Promise.all(
+        batch.map(async (seg) => {
+          const sCheck = validateAllowedHttpsUrl(seg.url, { allowedSuffixes: VOD_ALLOWED_SUFFIXES });
+          if (!sCheck.ok) throw new Error(`Хост сегмента не разрешён: ${sCheck.reason}`);
+          const sRes = await fetch(sCheck.url, { signal: controller.signal });
+          if (!sRes.ok) throw new Error(`Segment ${sRes.status}`);
+          return { dur: seg.dur, buf: Buffer.from(await sRes.arrayBuffer()) };
+        }),
+      );
+      for (const item of bufs) {
+        if (totalBytes + item.buf.length > MAX_VOD_SEG_BYTES) break;
+        chunks.push(item.buf);
+        totalBytes += item.buf.length;
+        actualDuration += item.dur;
+      }
+      if (totalBytes >= MAX_VOD_SEG_BYTES) break;
+    }
+
+    if (!chunks.length) {
+      return res.status(413).json({ error: "Фрагмент превышает лимит 25 МБ" });
+    }
+
+    res.setHeader("Content-Type", "video/mp2t");
+    res.setHeader("Access-Control-Expose-Headers", "X-Segment-Start, X-Segment-Duration");
+    res.setHeader("X-Segment-Start", String(Math.round(actualStart)));
+    res.setHeader("X-Segment-Duration", String(Math.max(5, Math.round(actualDuration))));
+    return res.send(Buffer.concat(chunks));
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      return res.status(504).json({ error: "Таймаут загрузки фрагмента Twitch" });
+    }
+    return res.status(502).json({ error: `Ошибка загрузки фрагмента: ${err?.message || String(err)}` });
+  } finally {
+    clearTimeout(timeout);
+  }
+});
+
 const THUMB_ALLOWED_HOSTS = new Set([
   "static-cdn.jtvnw.net",
   "clips-media-assets2.twitch.tv",
