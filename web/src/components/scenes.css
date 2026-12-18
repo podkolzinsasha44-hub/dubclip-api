@@ -1,0 +1,146 @@
+.scenes {
+  --mint: #69ffae;
+  display: grid;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.3fr);
+  gap: 22px;
+  margin-top: 24px;
+  align-items: start;
+}
+.scenes button {
+  font-size: 14px;
+  cursor: pointer;
+}
+.scene-view,
+.scene-options {
+  min-width: 0;
+  background: #13131f;
+  border-radius: 20px;
+  border: 1px solid #ffffff1a;
+  padding: 20px;
+}
+.scene-view {
+  position: sticky;
+  top: 80px;
+}
+.scene-view > div,
+.scene-options > div:first-child,
+.scene-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.scene-view > div button,
+.scene-options > div:first-child button,
+.scene-row button {
+  padding: 7px 10px;
+  background: #ffffff0b;
+  border-radius: 9px;
+  color: #c6c7d9;
+}
+.scene-view canvas {
+  width: 100%;
+  border-radius: 13px;
+  margin: 14px 0;
+}
+.scene-view .cf-green {
+  width: 100%;
+  height: 48px;
+  color: #091710;
+}
+.scene-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 7px;
+  margin: 14px 0;
+}
+.scene-thumb {
+  display: block;
+  width: 100%;
+  height: 60px;
+  object-fit: cover;
+  background: #050507;
+  border-radius: 7px;
+  margin-bottom: 4px;
+}
+.scenes .scene-grid button {
+  display: block;
+  font-size: 12px;
+  padding: 4px 4px 7px;
+  border-radius: 11px;
+  color: #c5c6db;
+  border: 1px solid #ffffff12;
+  background: #090913;
+  overflow-wrap: anywhere;
+}
+.scenes button[aria-pressed="true"] {
+  border-color: var(--mint);
+  color: var(--mint);
+  background: #69ffae12;
+}
+.scenes button:hover {
+  color: white;
+  border-color: #aaa;
+}
+.scene-row {
+  flex-wrap: wrap;
+  justify-content: start;
+  padding-top: 12px;
+  gap: 9px;
+  font-size: 14px;
+  color: #b5b5c7;
+}
+.scene-row span {
+  min-width: 44px;
+}
+.scene-row button[title] {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+}
+.scene-row button[title][aria-pressed="true"] {
+  outline: 2px solid white;
+  outline-offset: 2px;
+}
+@media (max-width: 900px) {
+  .scene-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@media (max-width: 720px) {
+  .scenes {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+  .scene-view {
+    position: static;
+  }
+  .scene-view canvas {
+    height: 215px;
+    object-fit: contain;
+    background: #050507;
+  }
+  .scene-grid {
+    display: flex;
+    overflow: auto;
+    scroll-snap-type: x proximity;
+    padding-bottom: 10px;
+  }
+  .scene-grid button {
+    flex: 0 0 94px;
+    scroll-snap-align: start;
+  }
+  .scene-view,
+  .scene-options {
+    padding: 12px;
+  }
+  .scene-row button {
+    font-size: 12px;
+  }
+  .scene-row {
+    gap: 7px;
+  }
+  .scene-row span {
+    width: 100%;
+  }
+}
