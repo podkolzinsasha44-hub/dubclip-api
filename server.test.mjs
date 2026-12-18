@@ -1,0 +1,375 @@
+import { describe, it, before, after } from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import os from "node:os";
+import path from "node:path";
+import fs from "node:fs/promises";
+
+process.env.NODE_ENV = "test";
+process.env.BOT_TOKEN = "123456:TEST_BOT_TOKEN_FOR_UNIT_TESTS";
+process.env.TG_WEBHOOK_SECRET = "test_secret_xyz_12345";
+process.env.PUBLIC_API_URL = "";
+
+import {
+  createTtlCache,
+  decryptSecret,
+  encryptSecret,
+  isSafeMp4Buffer,
+  sanitizeMp4Filename,
+  timingSafeEqualStr,
+  validateAllowedHttpsUrl,
+} from "./security.mjs";
+
+const {
+  app,
+  createAuthToken,
+  verifyAuthToken,
+  verifyTelegramInitData,
+  tryAwardReferral,
+  handleTgUpdate,
+  loadUsers,
+  saveUsers,
+} = await import("./server.mjs");
+
+function makeFakeMp4(extraBytes = 1024) {
+  const header = Buffer.from([
+    0x00, 0x00, 0x00, 0x18,
+    0x66, 0x74, 0x79, 0x70, // "ftyp"
+    0x69, 0x73, 0x6f, 0x6d, // "isom"
+    0x00, 0x00, 0x02, 0x00,
+    0x69, 0x73, 0x6f, 0x6d,
+    0x6d, 0x70, 0x34, 0x31,
+  ]);
+  return Buffer.concat([header, crypto.randomBytes(extraBytes)]);
+}
+
+function buildSignedInitData(userObj, botToken, authDateSec = Math.floor(Date.now() / 1000)) {
+  const params = new URLSearchParams();
+  params.set("auth_date", String(authDateSec));
+  params.set("query_id", "AAHdF6IQAAAAAN0XohDhrOrc");
+  params.set("user", JSON.stringify(userObj));
+  const pairs = [...params.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}=${v}`)
+    .join("\n");
+  const secretKey = crypto.createHmac("sha256", "WebAppData").update(botToken).digest();
+  const hash = crypto.createHmac("sha256", secretKey).update(pairs).digest("hex");
+  params.set("hash", hash);
+  return params.toString();
+}
+
+let server;
+let baseUrl;
+const testUsersBackupFile = path.join(os.tmpdir(), "clipfarm_users.json");
+let prevUsersRaw = null;
+
+before(async () => {
+  try {
+    prevUsersRaw = await fs.readFile(testUsersBackupFile, "utf8");
+  } catch {
+    prevUsersRaw = null;
+  }
+  await saveUsers({});
+  await new Promise((resolve) => {
+    server = app.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      baseUrl = `http://127.0.0.1:${addr.port}`;
+      resolve();
+    });
+  });
+});
+
+after(async () => {
+  await new Promise((resolve) => server.close(resolve));
+  if (prevUsersRaw !== null) {
+    await fs.writeFile(testUsersBackupFile, prevUsersRaw, "utf8").catch(() => {});
+  } else {
+    await fs.unlink(testUsersBackupFile).catch(() => {});
+  }
+});
+
+describe("Security primitives", () => {
+  it("timingSafeEqualStr compares securely", () => {
+    assert.equal(timingSafeEqualStr("abc123", "abc123"), true);
+    assert.equal(timingSafeEqualStr("abc123", "abc124"), false);
+    assert.equal(timingSafeEqualStr("short", "longer"), false);
+    assert.equal(timingSafeEqualStr("", ""), false);
+  });
+
+  it("isSafeMp4Buffer detects real MP4 and blocks HTML/scripts", () => {
+    assert.equal(isSafeMp4Buffer(makeFakeMp4(64)), true);
+    assert.equal(isSafeMp4Buffer(Buffer.from("<html><script>alert(1)</script></html>")), false);
+    assert.equal(isSafeMp4Buffer(Buffer.from("short")), false);
+  });
+
+  it("sanitizeMp4Filename strips path traversal and enforces .mp4", () => {
+    assert.equal(sanitizeMp4Filename("../../etc/passwd"), "etc_passwd.mp4");
+    assert.equal(sanitizeMp4Filename("buster clip!?.mp4"), "buster_clip.mp4");
+    assert.equal(sanitizeMp4Filename(""), "clipfarm-video.mp4");
+  });
+
+  it("validateAllowedHttpsUrl blocks SSRF bypasses", () => {
+    const allowed = { exactHosts: new Set(["static-cdn.jtvnw.net"]), hostSuffixes: ["twitch.tv"] };
+    assert.equal(validateAllowedHttpsUrl("https://static-cdn.jtvnw.net/a.jpg", allowed).ok, true);
+    assert.equal(validateAllowedHttpsUrl("https://clips.twitch.tv/a.mp4", allowed).ok, true);
+    assert.equal(validateAllowedHttpsUrl("http://static-cdn.jtvnw.net/a.jpg", allowed).ok, false);
+    assert.equal(validateAllowedHttpsUrl("https://127.0.0.1/admin", allowed).ok, false);
+    assert.equal(validateAllowedHttpsUrl("https://169.254.169.254/latest/meta-data", allowed).ok, false);
+    assert.equal(validateAllowedHttpsUrl("https://user:pass@static-cdn.jtvnw.net/a.jpg", allowed).ok, false);
+    assert.equal(validateAllowedHttpsUrl("https://static-cdn.jtvnw.net:8443/a.jpg", allowed).ok, false);
+    assert.equal(validateAllowedHttpsUrl("https://evil-twitch.tv/a.mp4", allowed).ok, false);
+  });
+
+  it("encryptSecret / decryptSecret protects tokens with AES-256-GCM", () => {
+    const enc = encryptSecret("tt_live_token_123", "super-secret");
+    assert.ok(enc.startsWith("enc:v1:"));
+    assert.notEqual(enc, "tt_live_token_123");
+    assert.equal(decryptSecret(enc, "super-secret"), "tt_live_token_123");
+    assert.equal(decryptSecret(enc, "wrong-secret"), "");
+    // Backward compatibility with legacy plaintext
+    assert.equal(decryptSecret("legacy_plain_tok", "super-secret"), "legacy_plain_tok");
+  });
+
+  it("createTtlCache bounds memory and expires stale entries", async () => {
+    const cache = createTtlCache({ ttlMs: 50, maxEntries: 2 });
+    cache.set("a", 1);
+    cache.set("b", 2);
+    cache.set("c", 3);
+    assert.equal(cache.size(), 2);
+    assert.equal(cache.get("a"), undefined);
+    assert.equal(cache.get("c"), 3);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(cache.get("c"), undefined);
+  });
+});
+
+describe("Auth, Replay Protection & Anti-Abuse", () => {
+  it("verifyTelegramInitData enforces HMAC + 24h replay window", () => {
+    const token = process.env.BOT_TOKEN;
+    const fresh = buildSignedInitData({ id: 777001, first_name: "Alex" }, token);
+    assert.equal(verifyTelegramInitData(fresh, token)?.id, 777001);
+
+    // Tampered hash
+    assert.equal(verifyTelegramInitData(fresh.replace(/hash=[a-f0-9]+/, "hash=" + "a".repeat(64)), token), null);
+
+    // Expired > 24h ago
+    const oldSec = Math.floor(Date.now() / 1000) - 90_000;
+    const stale = buildSignedInitData({ id: 777001 }, token, oldSec);
+    assert.equal(verifyTelegramInitData(stale, token), null);
+  });
+
+  it("createAuthToken / verifyAuthToken round-trip", () => {
+    const tok = createAuthToken(555123);
+    assert.equal(verifyAuthToken(tok)?.id, 555123);
+    assert.equal(verifyAuthToken("555123.00000000000000000000"), null);
+  });
+
+  it("Referral anti-abuse prevents self-ref, double-claim, and enforces daily cap", async () => {
+    const users = await loadUsers();
+    users["1001"] = { plan: "free", credits: 0, referrals: 0, referralTimestamps: [], createdAt: Date.now() };
+    users["1002"] = { plan: "free", credits: 0, referrals: 0, pendingReferrer: "1001", createdAt: Date.now() };
+    users["1003"] = { plan: "free", credits: 0, referrals: 0, pendingReferrer: "1003", createdAt: Date.now() };
+    await saveUsers(users);
+
+    // Self-referral blocked
+    const selfRes = await tryAwardReferral("1003");
+    assert.equal(selfRes.awarded, false);
+
+    // Valid referral awarded once
+    const okRes = await tryAwardReferral("1002");
+    assert.equal(okRes.awarded, true);
+    assert.equal(okRes.referrerCredits, 3);
+
+    // Double-claim blocked
+    const dupRes = await tryAwardReferral("1002");
+    assert.equal(dupRes.awarded, false);
+
+    // Daily cap (10/24h) enforced
+    const now = Date.now();
+    users["1001"].referralTimestamps = Array.from({ length: 10 }, () => now - 1000);
+    users["1004"] = { plan: "free", credits: 0, referrals: 0, pendingReferrer: "1001", createdAt: now };
+    await saveUsers(users);
+    const capRes = await tryAwardReferral("1004");
+    assert.equal(capRes.awarded, false);
+    assert.equal(capRes.reason, "referrer_cap_reached");
+  });
+
+  it("Stars payment webhook is idempotent and validates currency/amount", async () => {
+    const users = await loadUsers();
+    users["2001"] = { plan: "free", credits: 0, referrals: 0, paymentIds: [], createdAt: Date.now() };
+    await saveUsers(users);
+
+    const validPaymentUpdate = {
+      message: {
+        chat: { id: 2001 },
+        from: { id: 2001 },
+        successful_payment: {
+          currency: "XTR",
+          total_amount: 150,
+          invoice_payload: "plan:start:2001",
+          telegram_payment_charge_id: "chg_unique_001",
+        },
+      },
+    };
+
+    await handleTgUpdate(validPaymentUpdate);
+    assert.equal((await loadUsers())["2001"].credits, 15);
+
+    // Replay same payment charge ID -> must NOT double-credit
+    await handleTgUpdate(validPaymentUpdate);
+    assert.equal((await loadUsers())["2001"].credits, 15);
+
+    // Forged amount -> must be ignored
+    await handleTgUpdate({
+      message: {
+        chat: { id: 2001 },
+        from: { id: 2001 },
+        successful_payment: {
+          currency: "XTR",
+          total_amount: 1,
+          invoice_payload: "plan:farm:2001",
+          telegram_payment_charge_id: "chg_forged_002",
+        },
+      },
+    });
+    assert.equal((await loadUsers())["2001"].credits, 15);
+  });
+});
+
+describe("HTTP Endpoints, CORS, Headers, Credits & iOS MP4 Export", () => {
+  it("Sets hardened security headers and strict CORS allowlist", async () => {
+    const okRes = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: "https://kngeeks.gitverse.site" },
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.headers.get("access-control-allow-origin"), "https://kngeeks.gitverse.site");
+    assert.equal(okRes.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(okRes.headers.get("x-powered-by"), null);
+    assert.equal(okRes.headers.get("referrer-policy"), "strict-origin-when-cross-origin");
+
+    const badCors = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: "https://evil-phishing.example" },
+    });
+    assert.equal(badCors.headers.get("access-control-allow-origin"), null);
+  });
+
+  it("Blocks anonymous TTS abuse and path traversal on /api/hf and SSRF on /api/twitch/thumb", async () => {
+    const ttsRes = await fetch(`${baseUrl}/api/tts`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "spam" }),
+    });
+    assert.equal(ttsRes.status, 403);
+
+    const hfTrav = await fetch(`${baseUrl}/api/hf/onnx-community/whisper-base/..%2f..%2fetc/passwd`);
+    assert.equal(hfTrav.status, 403);
+
+    const ssrfThumb = await fetch(
+      `${baseUrl}/api/twitch/thumb?url=${encodeURIComponent("https://169.254.169.254/latest/meta-data")}`
+    );
+    assert.equal(ssrfThumb.status, 403);
+  });
+
+  it("Atomic /api/credits/consume prevents double-spend under concurrency and respects Idempotency-Key", async () => {
+    const users = await loadUsers();
+    users["3001"] = { plan: "start", credits: 1, referrals: 0, createdAt: Date.now() };
+    await saveUsers(users);
+    const tok = createAuthToken(3001);
+
+    const [r1, r2] = await Promise.all([
+      fetch(`${baseUrl}/api/credits/consume`, { method: "POST", headers: { "X-ClipFarm-Token": tok } }).then((r) => r.json()),
+      fetch(`${baseUrl}/api/credits/consume`, { method: "POST", headers: { "X-ClipFarm-Token": tok } }).then((r) => r.json()),
+    ]);
+    const consumedCount = Number(Boolean(r1.consumed)) + Number(Boolean(r2.consumed));
+    assert.equal(consumedCount, 1);
+    assert.equal((await loadUsers())["3001"].credits, 0);
+
+    // Idempotency key prevents accidental double click
+    users["3001"].credits = 5;
+    await saveUsers(users);
+    const id1 = await fetch(`${baseUrl}/api/credits/consume`, {
+      method: "POST",
+      headers: { "X-ClipFarm-Token": tok, "X-Idempotency-Key": "render-abc-1" },
+    }).then((r) => r.json());
+    const id2 = await fetch(`${baseUrl}/api/credits/consume`, {
+      method: "POST",
+      headers: { "X-ClipFarm-Token": tok, "X-Idempotency-Key": "render-abc-1" },
+    }).then((r) => r.json());
+    assert.equal(id1.credits, 4);
+    assert.equal(id2.credits, 4);
+    assert.equal((await loadUsers())["3001"].credits, 4);
+  });
+
+  it("iOS/TMA MP4 export blocks anonymous curl abuse, validates ftyp, issues signed HTTPS URL, and serves HTTP Range 206", async () => {
+    // Reject bare anonymous upload (no auth + no trusted Origin/Referer)
+    const anonUpload = await fetch(`${baseUrl}/api/export/temp`, {
+      method: "POST",
+      headers: { "Content-Type": "video/mp4" },
+      body: makeFakeMp4(512),
+    });
+    assert.equal(anonUpload.status, 403);
+
+    // Reject non-MP4 even from trusted Origin
+    const badUpload = await fetch(`${baseUrl}/api/export/temp`, {
+      method: "POST",
+      headers: {
+        Origin: "https://kngeeks.gitverse.site",
+        "Content-Type": "video/mp4",
+      },
+      body: Buffer.from("<html>not a video</html>"),
+    });
+    assert.equal(badUpload.status, 400);
+
+    // Upload valid MP4 from trusted Origin
+    const mp4 = makeFakeMp4(2048);
+    const upRes = await fetch(`${baseUrl}/api/export/temp`, {
+      method: "POST",
+      headers: {
+        Origin: "https://kngeeks.gitverse.site",
+        "Content-Type": "video/mp4",
+        "X-ClipFarm-Filename": "buster-clip.mp4",
+      },
+      body: mp4,
+    });
+    assert.equal(upRes.status, 200);
+    const upJson = await upRes.json();
+    assert.equal(upJson.ok, true);
+    assert.equal(upJson.size, mp4.length);
+
+    // Full download 200 + sandboxed headers
+    const dlUrl = new URL(upJson.downloadUrl);
+    const fullRes = await fetch(`${baseUrl}${dlUrl.pathname}${dlUrl.search}`);
+    assert.equal(fullRes.status, 200);
+    assert.equal(fullRes.headers.get("content-type"), "video/mp4");
+    assert.equal(fullRes.headers.get("accept-ranges"), "bytes");
+    assert.equal(fullRes.headers.get("content-security-policy"), "default-src 'none'; sandbox");
+    assert.equal(fullRes.headers.get("x-robots-tag"), "noindex, nofollow");
+    assert.match(fullRes.headers.get("content-disposition") || "", /attachment; filename="buster-clip\.mp4"/);
+    const fullBuf = Buffer.from(await fullRes.arrayBuffer());
+    assert.equal(fullBuf.equals(mp4), true);
+
+    // HTTP Range 206 Partial Content (critical for iOS Safari / AVPlayer / Telegram)
+    const rangeRes = await fetch(`${baseUrl}${dlUrl.pathname}${dlUrl.search}`, {
+      headers: { Range: "bytes=0-31" },
+    });
+    assert.equal(rangeRes.status, 206);
+    assert.equal(rangeRes.headers.get("content-range"), `bytes 0-31/${mp4.length}`);
+    const partBuf = Buffer.from(await rangeRes.arrayBuffer());
+    assert.equal(partBuf.length, 32);
+    assert.equal(partBuf.equals(mp4.subarray(0, 32)), true);
+
+    // Tampered signature rejected
+    const tampered = `${baseUrl}${dlUrl.pathname}?exp=${dlUrl.searchParams.get("exp")}&sig=deadbeefdeadbeefdeadbeef`;
+    const tamRes = await fetch(tampered);
+    assert.equal(tamRes.status, 404);
+  });
+
+  it("TikTok OAuth status reports unconfigured cleanly when env keys are absent", async () => {
+    const stRes = await fetch(`${baseUrl}/api/tiktok/status`);
+    assert.equal(stRes.status, 200);
+    const st = await stRes.json();
+    assert.equal(st.ok, true);
+    assert.equal(st.configured, false);
+    assert.equal(st.mode, "inbox");
+  });
+});
