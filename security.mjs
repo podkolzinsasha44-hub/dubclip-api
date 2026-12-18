@@ -84,7 +84,7 @@ export function validateAllowedHttpsUrl(
 }
 
 /**
- * Lightweight zero-dependency sliding-window rate limiter with bounded memory.
+ * Lightweight zero-dependency fixed-window rate limiter with bounded memory.
  */
 export function createRateLimiter({
   windowMs = 60_000,
@@ -95,21 +95,11 @@ export function createRateLimiter({
   maxEntries = 10_000,
 } = {}) {
   const buckets = new Map();
-  let lastPrune = Date.now();
-
+  // Equal lifetime and insertion order. Each expires once.
   function prune(now) {
-    if (now - lastPrune < Math.min(windowMs, 30_000) && buckets.size < maxEntries) return;
-    lastPrune = now;
     for (const [k, entry] of buckets) {
-      if (now >= entry.resetAt) buckets.delete(k);
-    }
-    if (buckets.size > maxEntries) {
-      const toDrop = buckets.size - Math.floor(maxEntries * 0.8);
-      let dropped = 0;
-      for (const k of buckets.keys()) {
-        buckets.delete(k);
-        if (++dropped >= toDrop) break;
-      }
+      if (now < entry.resetAt) break;
+      buckets.delete(k);
     }
   }
 
@@ -120,7 +110,13 @@ export function createRateLimiter({
     const cost = Math.max(1, Number(costFn(req)) || 1);
     let entry = buckets.get(key);
 
-    if (!entry || now >= entry.resetAt) {
+    if (!entry) {
+      if (buckets.size >= maxEntries) {
+        const first = buckets.values().next().value;
+        const retryAfterSec = Math.max(1, Math.ceil((first.resetAt-now)/1000));
+        res.setHeader("Retry-After",String(retryAfterSec));
+        return res.status(429).json({error:message,retryAfterSec});
+      }
       entry = { count: 0, resetAt: now + windowMs };
       buckets.set(key, entry);
     }
@@ -150,11 +146,11 @@ export function createUserThrottle({ windowMs = 30_000, max = 12, maxEntries = 5
 
   return function allow(userId) {
     const now = Date.now();
-    if (buckets.size > maxEntries) {
-      for (const [k, v] of buckets) {
-        if (now >= v.resetAt) buckets.delete(k);
-      }
+    for (const [k,v] of buckets) {
+      if (now < v.resetAt) break;
+      buckets.delete(k);
     }
+    if (buckets.size >= maxEntries && !buckets.has(String(userId))) return false;
     const key = String(userId);
     let entry = buckets.get(key);
     if (!entry || now >= entry.resetAt) {

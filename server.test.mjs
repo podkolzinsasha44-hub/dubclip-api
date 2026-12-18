@@ -611,7 +611,7 @@ describe("Release 4.6", () => {
     assert.equal((await fetch(baseUrl + "/api/twitch/vod/abc/segment")).status, 400);
     const { saveVodAnalysis } = await import("./store.mjs");
     await saveVodAnalysis("9999999", "buster", {
-      version: 3,
+      version: 4,
       vod: { id: "9999999", title: "Test Stream", lengthSeconds: 3600 },
       analyzedMessages: 120,
       uniqueAuthors: 40,
@@ -625,3 +625,128 @@ describe("Release 4.6", () => {
     assert.equal(cachedVod.moments[0].score, 92);
   });
 });
+
+describe("Admission controls", () => {
+  it("isolates Telegram delivery and verifies the Telegram header before parsing", async()=>{
+    const secret=process.env.TG_WEBHOOK_SECRET;
+    const url=baseUrl+"/api/tg/webhook/"+secret;
+    const send=(verified,body)=>fetch(url,{method:"POST",
+      headers:{"Content-Type":"application/json",...(verified?{"X-Telegram-Bot-Api-Secret-Token":secret}:{})},body});
+    assert.equal((await send(false,"{")).status,403);
+    assert.equal((await send(true,"{}")).status,200);
+    assert.equal((await send(true,"{")).status,400);
+  });
+  it("applies a small JSON limit to metrics", async()=>{
+    const response=await fetch(baseUrl+"/api/metrics",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({event:"x".repeat(17000)})});
+    assert.equal(response.status,413);
+    assert.equal(typeof (await response.json()).error,"string");
+  });
+  it("releases capacity exactly once on finish or disconnect",async()=>{
+    const {EventEmitter}=await import("node:events");
+    const {concurrency}=await import("./traffic.mjs");
+    const gate=concurrency(2,1);
+    const enter=ip=>{
+      const res=Object.assign(new EventEmitter(),{setHeader(){},status(code){this.code=code;return this},json(){}});
+      gate({ip},res,()=>{res.code=200});
+      return res;
+    };
+    const a=enter("a"),b=enter("b");
+    assert.equal(a.code,200);
+    assert.equal(enter("a").code,429);
+    assert.equal(enter("c").code,503);
+    a.emit("finish"); a.emit("close");
+    assert.equal(enter("c").code,200);
+    assert.equal(enter("d").code,503);
+    b.emit("close");
+    assert.equal(enter("d").code,200);
+  });
+  it("respects client and process budgets, including capacity", async()=>{
+    const {createRateLimiter}=await import("./security.mjs");
+    const {globalBudget}=await import("./traffic.mjs");
+    const enter=(limiter,ip)=>{
+      let code;
+      limiter({ip},{setHeader(){},status(n){code=n;return this},json(){}},()=>{code=200});
+      return code;
+    };
+    const personal=createRateLimiter({max:2,maxEntries:1});
+    assert.deepEqual(["a","b","a","a"].map(k=>enter(personal,k)),[200,429,200,429]);
+    const shared=globalBudget(2);
+    assert.deepEqual(["a","b","c"].map(k=>enter(shared,k)),[200,200,429]);
+  });
+  it("enforces cumulative HLS byte limit during download",async()=>{
+    const {readSegment}=await import("./traffic.mjs");
+    const budget={remaining:6};
+    assert.equal((await readSegment(new Response("abc"),budget)).toString(),"abc");
+    await assert.rejects(readSegment(new Response("abcd"),budget),{code:"SEGMENT_LIMIT"});
+  });
+  it("aggregates response counts without identifiers, and clears each window",async()=>{
+    const {EventEmitter}=await import("node:events");
+    const {trafficSummary}=await import("./traffic.mjs");
+    const lines=[];
+    const report=trafficSummary(line=>lines.push(JSON.parse(line)));
+    for(const statusCode of [200,403,429,429]){
+      const res=Object.assign(new EventEmitter(),{statusCode});
+      report.observe({ip:"private"},res,()=>res.emit("finish"));
+    }
+    report.flush(); report.flush();
+    assert.deepEqual(lines,[{event:"clipfarm.traffic",windowSec:60,counts:{403:1,429:2}}]);
+  });
+});
+
+describe("VOD shortlisting",()=>{
+  it("analyses a synthetic Twitch archive, refines its only peak and reuses the result", async () => {
+    const client = globalThis.fetch;
+    const url = baseUrl + "/api/twitch/vod/81818181/analyze";
+    let requests = 0;
+    try {
+      globalThis.fetch = async (target, options) => {
+        assert.equal(String(target), "https://gql.twitch.tv/gql");
+        const { query, variables } = JSON.parse(options.body);
+        requests++;
+        if (!query.includes("comments(")) {
+          const video = { id:"81818181", lengthSeconds:600, title:"Эфир", owner:{login:"demo"} };
+          return Response.json({data:{video}});
+        }
+        const { off } = variables;
+        const peak = off >= 210 && off <= 240;
+        const edges = Array.from({length:12}, (_, i) => ({
+          node: {
+            contentOffsetSeconds: peak ? 240 + Math.floor(i / 4) : off + i * 2,
+            commenter:{ id:String(i) },
+            message:{fragments:[{text:peak ? "клатч!" : "обсуждаем матч"}]}
+          }
+        }));
+        return Response.json({data:{video:{comments:{edges}}}});
+      };
+      const result = await (await client(url)).json();
+      assert.equal(result.version, 4);
+      assert.equal(result.cached, false);
+      assert.equal(result.moments.length, 1);
+      const [m] = result.moments;
+      assert.equal(m.emotion, "Игра");
+      assert.equal(m.viewers, 12);
+      assert.equal(m.burstStart, 240);
+      assert.ok(m.start < m.estimatedMoment && m.estimatedMoment < m.end);
+      const count = requests;
+      const again = await (await client(url)).json();
+      assert.equal(again.cached, true);
+      assert.equal(requests, count);
+    } finally {
+      globalThis.fetch = client;
+    }
+  });
+ it("keeps varied independent reactions and discards repetition and overlapping peaks",async()=>{
+  const {rankChat}=await import("./highlights.mjs")
+  const samples=Array.from({length:10},(_,i)=>({peak:i*120,rate:2,count:30,uniqueUsers:20,emotionHits:0,emotion:""}))
+  samples[1]={...samples[1],rate:20,emotionHits:45,uniqueUsers:1}
+  samples[2]={...samples[2],rate:8,emotionHits:19,emotion:"Игра"}
+  samples[3]={...samples[2],peak:252}
+  samples[5]={...samples[5],rate:6,emotionHits:14,emotion:"Спор"}
+  assert.deepEqual(rankChat(samples).map(s=>s.emotion),["Игра","Спор"])
+ })
+ it("isolates an onset near the peak",async()=>{
+   const {waveStart}=await import("./highlights.mjs")
+   const b={users:new Set([1,2,3,4]),reactions:new Set([1,2,3])}
+   assert.equal(waveStart(new Map([[10,b],[38,b],[40,b]]),40,1),38)
+ })
+})

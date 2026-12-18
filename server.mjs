@@ -1,5 +1,8 @@
 import "dotenv/config";
 import express from "express";
+import {rankChat,waveStart} from "./highlights.mjs";
+import {createServer} from "node:http";
+import {concurrency, globalBudget, readSegment, trafficSummary} from "./traffic.mjs";
 import cors from "cors";
 import os from "node:os";
 import path from "node:path";
@@ -44,9 +47,40 @@ const EXPORT_SIGNING_SECRET = (
 ).trim();
 
 app.disable("x-powered-by");
-app.set("trust proxy", 1);
+app.set("trust proxy", process.env.RENDER ? 1 : false);
 app.use(securityHeadersMiddleware);
+const traffic=trafficSummary();
+app.use(traffic.observe);
+const invalidHookGlobal=globalBudget(30);
+const invalidHookLimit=createRateLimiter({max:10,windowMs:60_000});
+const verifyHook=(req,res,next)=>{
+  const secret=getWebhookSecret();
+  if (secret && timingSafeEqualStr(req.params.secret,secret) &&
+      timingSafeEqualStr(req.get("x-telegram-bot-api-secret-token"),secret)) return next();
+  return invalidHookGlobal(req,res,()=>invalidHookLimit(req,res,()=>res.sendStatus(403)));
+};
+app.post("/api/tg/webhook/:secret",verifyHook,concurrency(16),
+  express.json({limit:"256kb",inflate:false}),async(req,res)=>{
+    try {
+      await handleTgUpdate(req.body || {});
+      res.sendStatus(200);
+    } catch { res.sendStatus(503); }
+  });
 
+const smallJson=express.json({limit:"16kb",inflate:false});
+const audioJson=express.json({limit:"64kb",inflate:false});
+const intake=globalBudget(160);
+const perClientBurst=createRateLimiter({max:55,windowMs:5000});
+const generalLimiter=createRateLimiter({windowMs:60_000,max:90});
+const publicSlots=concurrency(96,24);
+const healthSlots=globalBudget(30);
+const metadataSlots=concurrency(20,5);
+const heavyJobs=concurrency(2,1);
+const uploadSlots=concurrency(2,1);
+const mediaSlots=concurrency(16,6);
+const analysisLimiter=createRateLimiter({max:6,windowMs:60_000});
+const segmentLimiter=createRateLimiter({max:10,windowMs:60_000});
+const metricsLimiter=createRateLimiter({max:24,windowMs:60_000});
 const EXTRA_ORIGINS = String(process.env.ALLOWED_ORIGINS || "")
   .split(",")
   .map((s) => s.trim())
@@ -85,10 +119,17 @@ app.use(
     ],
     exposedHeaders: ["X-RateLimit-Remaining", "Retry-After"],
     maxAge: 86400,
+    preflightContinue: true,
   }),
 );
 
-app.use(express.json({ limit: "1mb" }));
+
+app.use((req,res,next)=>{
+  if(req.method==="GET" && req.path==="/api/health")return healthSlots(req,res,next);
+  return intake(req,res,()=>perClientBurst(req,res,()=>generalLimiter(req,res,()=>publicSlots(req,res,next))));
+});
+
+app.use((req,res,next)=>req.method==="OPTIONS"?res.sendStatus(204):next());
 app.use(
   "/bot-banners",
   express.static(path.join(path.dirname(fileURLToPath(import.meta.url)), "bot_banners"), {
@@ -96,7 +137,6 @@ app.use(
   }),
 );
 
-const generalLimiter = createRateLimiter({ windowMs: 60_000, max: 90 });
 const clipsLimiter = createRateLimiter({
   windowMs: 60_000,
   max: 30,
@@ -166,10 +206,7 @@ const exportStore = createExportStore({
   maxFileBytes: 35 * 1024 * 1024,
 });
 
-app.use("/api/", (req, res, next) => {
-  if (req.path.startsWith("/tg/webhook/")) return next();
-  return generalLimiter(req, res, next);
-});
+
 
 const GEMINI_VOICES = {
   male: "Puck",
@@ -606,7 +643,7 @@ function requireLegacyAiAccess(req, res, next) {
   return next();
 }
 
-app.post("/api/tts", legacyAiLimiter, requireLegacyAiAccess, async (req, res) => {
+app.post("/api/tts", legacyAiLimiter, requireLegacyAiAccess, audioJson, async (req, res) => {
   try {
     const text = String(req.body?.text || "").trim();
     if (!text) {
@@ -631,7 +668,7 @@ app.post("/api/tts", legacyAiLimiter, requireLegacyAiAccess, async (req, res) =>
   }
 });
 
-app.post("/api/tts-test", legacyAiLimiter, requireLegacyAiAccess, async (req, res) => {
+app.post("/api/tts-test", legacyAiLimiter, requireLegacyAiAccess, audioJson, async (req, res) => {
   try {
     const text =
       String(req.body?.text || "").trim() || "Привет! Это тест русской озвучки для вертикальных роликов.";
@@ -658,7 +695,7 @@ app.post(
   "/api/process",
   legacyAiLimiter,
   requireLegacyAiAccess,
-  express.json({ limit: "15mb" }),
+  concurrency(2,1), express.json({ limit: "1mb", inflate:false }),
   async (req, res) => {
     try {
       const groqKey = process.env.GROQ_API_KEY?.trim() || "";
@@ -932,7 +969,7 @@ async function fetchTwitchClips(login, period, limit) {
   };
 }
 
-app.get("/api/twitch/clip/:slug", clipsLimiter, async (req, res) => {
+app.get("/api/twitch/clip/:slug", clipsLimiter, metadataSlots, async (req, res) => {
   try {
     const slug = String(req.params.slug || "").trim();
     if (!/^[A-Za-z0-9_-]{4,120}$/.test(slug)) {
@@ -1018,7 +1055,7 @@ app.get("/api/twitch/clip/:slug", clipsLimiter, async (req, res) => {
   }
 });
 
-app.get("/api/twitch/clips", clipsLimiter, async (req, res) => {
+app.get("/api/twitch/clips", clipsLimiter, metadataSlots, async (req, res) => {
   try {
     const rawLogin = String(req.query.login || "")
       .trim()
@@ -1124,7 +1161,7 @@ app.get("/api/twitch/clips", clipsLimiter, async (req, res) => {
   }
 });
 
-app.get("/api/radar/activity", clipsLimiter, async (req, res) => {
+app.get("/api/radar/activity", clipsLimiter, metadataSlots, async (req, res) => {
   try {
     const rawLogin = String(req.query.login || "")
       .trim()
@@ -1150,6 +1187,8 @@ const NOISE_CHAT_RE =
   /https?:\/\/|t\.me\/|vk\.com\/|discord\.gg|^(донат|магазин|подписк|канал)\b|^(ку+|привет|здаров\p{L}*|хай|всем(\s+привет)?|пока|удачи)[!.)\s]*$|^(громче|тише|лагает|лаги|фпс|звук|эхо)[!?\s]*$|^[+\-12345\s]{1,4}$|^участвую[!.\s]*$/iu;
 
 const VOD_EMOTIONS = [
+  ["Игра", /клатч|(?:затащил|вытащил) (?:раунд|катку)|хедшот|минус (три|пять)|(?:^|\s)эйс(?!\p{L})|\b(ace|clutch)\b/iu,1.35],
+  ["Спор", /не согласен|ты не прав|кто прав|аргумент|докажи|неправда|вр[её]шь|разн[её]с по фактам/iu,1.25],
   ["Клипайте", /клип|нарезк|в\s*тт|в\s*тикток|в\s*шортс|в\s*рилс|в\s*эдит|\bclipped?\b/iu, 1.8],
   [
     "Осуждаю",
@@ -1186,7 +1225,7 @@ function formatTwitchHms(sec) {
   return `${h}h${m}m${rem}s`;
 }
 
-app.get("/api/twitch/vods", clipsLimiter, async (req, res) => {
+app.get("/api/twitch/vods", clipsLimiter, metadataSlots, async (req, res) => {
   try {
     const rawLogin = String(req.query.login || "")
       .trim()
@@ -1260,20 +1299,23 @@ app.get("/api/twitch/vods", clipsLimiter, async (req, res) => {
   }
 });
 
-app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
+app.get("/api/twitch/vod/:id/analyze", clipsLimiter, analysisLimiter, heavyJobs, async (req,res)=>{
+  const disconnect=new AbortController();
+  res.once("close",()=>disconnect.abort());
+  const signal=AbortSignal.any([disconnect.signal,AbortSignal.timeout(60_000)]);
+  const deadline=ms=>AbortSignal.any([signal,AbortSignal.timeout(ms)]);
   try {
     const vodId = String(req.params.id || "").trim();
     if (!/^\d{6,16}$/.test(vodId)) {
       return res.status(400).json({ error: "Некорректный ID трансляции Twitch" });
     }
-    const fresh = String(req.query.fresh || "") === "1";
-    const cached = !fresh ? await getCachedVodAnalysis(vodId).catch(() => null) : null;
-    if (cached && cached.version === 3) {
+    const cached = await getCachedVodAnalysis(vodId).catch(() => null);
+    if (cached && cached.version === 4) {
       return res.json({ ok: true, cached: true, ...cached });
     }
     const metaRes = await fetch(TWITCH_GQL_URL, {
       method: "POST",
-      signal: AbortSignal.timeout(12_000),
+      signal: deadline(12_000),
       headers: { "Client-ID": TWITCH_CLIENT_ID, "Content-Type": "application/json" },
       body: JSON.stringify({
         query: `query($id:ID!){
@@ -1310,13 +1352,14 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
     const allAuthors = new Set();
 
     for (let i = 0; i < offsets.length; i += 8) {
+      signal.throwIfAborted();
       const batch = offsets.slice(i, i + 8);
       const batchRes = await Promise.all(
         batch.map(async (off) => {
           try {
             const cRes = await fetch(TWITCH_GQL_URL, {
               method: "POST",
-              signal: AbortSignal.timeout(10_000),
+              signal: deadline(10_000),
               headers: { "Client-ID": TWITCH_CLIENT_ID, "Content-Type": "application/json" },
               body: JSON.stringify({
                 query: `query($id:ID!,$off:Int!){
@@ -1341,6 +1384,7 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
             const users = new Set();
             const catCounts = new Map();
             const emoOffsets = [];
+            const reacted = new Set();
             let count = 0;
             let emotionHits = 0;
             let minOff = off;
@@ -1357,12 +1401,15 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
               users.add(uid);
               allAuthors.add(uid);
               count++;
+              if(reacted.has(uid))continue;
               let hitEmo = false;
               for (const [label, rx, weight] of VOD_EMOTIONS) {
                 if (rx.test(txt)) {
                   emotionHits += weight;
                   hitEmo = true;
+                  reacted.add(uid);
                   catCounts.set(label, (catCounts.get(label) || 0) + weight);
+                  break;
                 }
               }
               if (hitEmo) emoOffsets.push(at);
@@ -1409,52 +1456,26 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
       return nearest ? Math.min(100, Math.max(4, Math.round((nearest.rate / maxRate) * 100))) : 4;
     });
 
-    const scored = samples
-      .map((s) => {
-        const ratio = s.rate / Math.max(0.15, medianRate);
-        const score = Math.min(
-          100,
-          Math.round(28 * Math.log2(ratio + 1) + Math.min(30, s.emotionHits * 2.5) + Math.min(20, s.uniqueUsers * 0.6)),
-        );
-        const start = Math.max(0, s.peak - 35);
-        const end = Math.min(lengthSeconds, s.peak + 15);
-        return {
-          peak: s.peak,
-          start,
-          end,
-          score,
-          ratio: Number(ratio.toFixed(1)),
-          messages: s.count,
-          viewers: s.uniqueUsers,
-          emotion: s.emotion || undefined,
-          title: s.emotion
-            ? `${s.emotion} в чате (×${ratio.toFixed(1)})`
-            : `Всплеск чата (×${ratio.toFixed(1)})`,
-          twitchUrl: `https://www.twitch.tv/videos/${vodId}?t=${formatTwitchHms(start)}`,
-        };
-      })
-      .sort((a, b) => b.score - a.score);
-
-    const moments = [];
-    for (const m of scored) {
-      if (moments.every((x) => Math.abs(x.peak - m.peak) >= 60)) {
-        moments.push(m);
-        if (moments.length === 15) break;
-      }
-    }
+    signal.throwIfAborted();
+    if(!samples.length)return res.status(502).json({error:"Twitch не вернул чат. Проверь локальную запись по звуку."});
+    const moments=rankChat(samples).map(s=>({
+      peak:s.peak, score:s.score, ratio:s.ratio, messages:s.count, viewers:s.uniqueUsers,
+      emotion:s.emotion||undefined, title:(s.emotion||"Всплеск")+" в чате",
+    }));
 
     // Onset refinement pass: find where the chat reaction actually started (not the middle of the spam)
     const DEFAULT_TWITCH_LAG = 10;
     for (let i = 0; i < moments.length; i += 5) {
+      signal.throwIfAborted();
       const batch = moments.slice(i, i + 5);
       await Promise.all(
         batch.map(async (m) => {
-          const probeOff = Math.max(0, m.peak - 35);
-          let burstStart = Math.max(0, m.peak - 8);
+          const probeOff = Math.max(0, m.peak - 12);
+          let burstStart = Math.max(0, m.peak - 4);
           try {
             const pRes = await fetch(TWITCH_GQL_URL, {
               method: "POST",
-              signal: AbortSignal.timeout(8_000),
+              signal: deadline(8_000),
               headers: { "Client-ID": TWITCH_CLIENT_ID, "Content-Type": "application/json" },
               body: JSON.stringify({
                 query: `query($id:ID!,$off:Int!){
@@ -1463,6 +1484,7 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
                       edges{
                         node{
                           contentOffsetSeconds
+                          commenter{ id }
                           message{ fragments{ text } }
                         }
                       }
@@ -1484,15 +1506,14 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
                 const txt = (node.message?.fragments || []).map((f) => f?.text || "").join("").trim();
                 if (!txt || txt.startsWith("!") || NOISE_CHAT_RE.test(txt)) continue;
                 const binKey = Math.floor(at / 2) * 2;
-                const cur = bins.get(binKey) || { count: 0, emoHits: 0 };
-                cur.count++;
-                if (VOD_EMOTIONS.some(([, rx]) => rx.test(txt))) cur.emoHits++;
-                bins.set(binKey, cur);
+                const uid=node.commenter?.id;
+                if(!uid)continue;
+                const cur=bins.get(binKey)||{users:new Set(),reactions:new Set()};
+                cur.users.add(uid);
+                if(VOD_EMOTIONS.some(([,rx])=>rx.test(txt)))cur.reactions.add(uid);
+                bins.set(binKey,cur);
               }
-              const sortedBins = [...bins.entries()].sort((a, b) => a[0] - b[0]);
-              const rateThreshold = Math.max(1.2, medianRate * 2);
-              const firstHit = sortedBins.find(([, b]) => b.count / 2 >= rateThreshold || b.emoHits >= 2);
-              if (firstHit) burstStart = firstHit[0];
+              burstStart=waveStart(bins,m.peak,medianRate);
             }
           } catch {
             // Keep fallback burstStart
@@ -1508,7 +1529,7 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
     }
 
     const payload = {
-      version: 3,
+      version: 4,
       vod: {
         id: String(video.id),
         title: video.title || "Запись стрима",
@@ -1528,9 +1549,12 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
       moments,
     };
 
+    signal.throwIfAborted();
     await saveVodAnalysis(vodId, login, payload).catch(() => {});
     return res.json({ ok: true, cached: false, ...payload });
   } catch (err) {
+    if (res.destroyed) return;
+    if (signal.aborted) return res.status(504).json({error:"Истекло время разбора. Повтори позже."});
     return res.status(500).json({ error: `Ошибка разбора трансляции: ${err?.message || String(err)}` });
   }
 });
@@ -1546,10 +1570,10 @@ const VOD_ALLOWED_SUFFIXES = [
 ];
 const MAX_VOD_SEG_BYTES = 45 * 1024 * 1024;
 
-app.get("/api/twitch/vod/:id/segment", mediaProxyLimiter, async (req, res) => {
+app.get("/api/twitch/vod/:id/segment", mediaProxyLimiter, segmentLimiter, heavyJobs, async (req, res) => {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 45_000);
-  req.on("close", () => controller.abort());
+  res.once("close", () => controller.abort());
   try {
     const vodId = String(req.params.id || "").trim();
     if (!/^\d{6,16}$/.test(vodId)) {
@@ -1624,11 +1648,12 @@ app.get("/api/twitch/vod/:id/segment", mediaProxyLimiter, async (req, res) => {
       return res.status(404).json({ error: "Указанный таймкод выходит за пределы записи" });
     }
 
+    if (picked.length>100) return res.status(413).json({error:"Слишком много частей видео"});
+    const budget={remaining:MAX_VOD_SEG_BYTES};
     const actualStart = picked[0].start;
     const mapUrl = picked[0].mapUrl || "";
     let actualDuration = 0;
     const chunks = [];
-    let totalBytes = 0;
 
     if (mapUrl) {
       const mCheck = validateAllowedHttpsUrl(mapUrl, { hostSuffixes: VOD_ALLOWED_SUFFIXES });
@@ -1637,9 +1662,9 @@ app.get("/api/twitch/vod/:id/segment", mediaProxyLimiter, async (req, res) => {
       }
       const initRes = await fetch(mCheck.url, { signal: controller.signal });
       if (!initRes.ok) throw new Error(`Init segment ${initRes.status}`);
-      const initBuf = Buffer.from(await initRes.arrayBuffer());
+      const initBuf = await readSegment(initRes,budget);
       chunks.push(initBuf);
-      totalBytes += initBuf.length;
+
     }
 
     for (let i = 0; i < picked.length; i += 3) {
@@ -1650,16 +1675,16 @@ app.get("/api/twitch/vod/:id/segment", mediaProxyLimiter, async (req, res) => {
           if (!sCheck.ok) throw new Error(`Хост сегмента не разрешён: ${sCheck.reason}`);
           const sRes = await fetch(sCheck.url, { signal: controller.signal });
           if (!sRes.ok) throw new Error(`Segment ${sRes.status}`);
-          return { dur: seg.dur, buf: Buffer.from(await sRes.arrayBuffer()) };
+          return { dur: seg.dur, buf: await readSegment(sRes,budget) };
         }),
       );
       for (const item of bufs) {
-        if (totalBytes + item.buf.length > MAX_VOD_SEG_BYTES) break;
+
         chunks.push(item.buf);
-        totalBytes += item.buf.length;
+
         actualDuration += item.dur;
       }
-      if (totalBytes >= MAX_VOD_SEG_BYTES) break;
+
     }
 
     if (!chunks.length || actualDuration <= 0) {
@@ -1673,6 +1698,9 @@ app.get("/api/twitch/vod/:id/segment", mediaProxyLimiter, async (req, res) => {
     res.setHeader("X-Segment-Format", mapUrl ? "mp4" : "ts");
     return res.send(Buffer.concat(chunks));
   } catch (err) {
+    controller.abort();
+    if(res.destroyed)return;
+    if(err?.code==="SEGMENT_LIMIT")return res.status(413).json({error:"Фрагмент превышает лимит 45 МБ"});
     if (err?.name === "AbortError") {
       return res.status(504).json({ error: "Таймаут загрузки фрагмента Twitch" });
     }
@@ -1692,10 +1720,10 @@ const MAX_THUMB_BYTES = 5 * 1024 * 1024;
 let activeVideoStreams = 0;
 const MAX_CONCURRENT_VIDEO_STREAMS = 12;
 
-app.get("/api/twitch/thumb", mediaProxyLimiter, async (req, res) => {
+app.get("/api/twitch/thumb", mediaProxyLimiter, mediaSlots, async (req, res) => {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15_000);
-  req.on("close", () => controller.abort());
+  res.once("close", () => {clearTimeout(timeout);controller.abort()});
   try {
     const check = validateAllowedHttpsUrl(req.query.url, { exactHosts: THUMB_ALLOWED_HOSTS });
     if (!check.ok) {
@@ -1739,12 +1767,10 @@ app.get("/api/twitch/thumb", mediaProxyLimiter, async (req, res) => {
     if (!res.headersSent) {
       res.status(400).json({ error: `Ошибка превью: ${err?.message || String(err)}` });
     }
-  } finally {
-    clearTimeout(timeout);
   }
 });
 
-app.get("/api/twitch/video", mediaProxyLimiter, async (req, res) => {
+app.get("/api/twitch/video", mediaProxyLimiter, mediaSlots, async (req, res) => {
   if (activeVideoStreams >= MAX_CONCURRENT_VIDEO_STREAMS) {
     return res.status(503).json({ error: "Сервер занят загрузкой клипов, повторите через пару секунд" });
   }
@@ -1759,7 +1785,7 @@ app.get("/api/twitch/video", mediaProxyLimiter, async (req, res) => {
       activeVideoStreams = Math.max(0, activeVideoStreams - 1);
     }
   };
-  req.on("close", () => {
+  res.once("close", () => {
     controller.abort();
     release();
   });
@@ -1843,7 +1869,7 @@ app.get("/api/twitch/video", mediaProxyLimiter, async (req, res) => {
     if (contentRange) res.setHeader("Content-Range", contentRange);
 
     const nodeStream = Readable.fromWeb(upstream.body);
-    nodeStream.on("error", release);
+    nodeStream.on("error", () => { release(); res.destroy(); });
     nodeStream.pipe(res);
   } catch (err) {
     release();
@@ -1855,10 +1881,10 @@ app.get("/api/twitch/video", mediaProxyLimiter, async (req, res) => {
 
 const HF_ALLOWED_PREFIXES = ["onnx-community/whisper-base/", "onnx-community/whisper-tiny/"];
 
-app.get(/^\/api\/hf\/(.+)$/, mediaProxyLimiter, async (req, res) => {
+app.get(/^\/api\/hf\/(.+)$/, mediaProxyLimiter, mediaSlots, async (req, res) => {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 45_000);
-  req.on("close", () => controller.abort());
+  res.once("close", () => {clearTimeout(timeout);controller.abort()});
   try {
     const subpath = String(req.params[0] || "").replace(/^\/+/, "");
     if (
@@ -1889,14 +1915,12 @@ app.get(/^\/api\/hf\/(.+)$/, mediaProxyLimiter, async (req, res) => {
     if (cl) res.setHeader("Content-Length", cl);
 
     const stream = Readable.fromWeb(upstream.body);
-    stream.on("error", () => {});
+    stream.on("error", () => res.destroy());
     stream.pipe(res);
   } catch (err) {
     if (!res.headersSent) {
       res.status(500).json({ error: `Ошибка прокси HF: ${err?.message || String(err)}` });
     }
-  } finally {
-    clearTimeout(timeout);
   }
 });
 
@@ -1904,7 +1928,24 @@ app.get(/^\/api\/hf\/(.+)$/, mediaProxyLimiter, async (req, res) => {
 const BOT_TOKEN = (process.env.BOT_TOKEN || "").trim();
 const WEBAPP_URL = (process.env.WEBAPP_URL || "https://kngeeks.gitverse.site/").trim();
 const REQUIRED_CHANNEL = (process.env.REQUIRED_CHANNEL || "").trim();
-const BOT_USERNAME = (process.env.BOT_USERNAME || "clipfarm_app_bot").trim();
+let BOT_USERNAME = (process.env.BOT_USERNAME || "clipfarm_app_bot").trim().replace(/^@+/,"");
+let botVerified = false;
+async function syncBotName() {
+  if (!BOT_TOKEN) return;
+  try {
+    const me=await tgApi("getMe",{});
+    const username=me?.result?.username;
+    if (!me?.ok || !me?.result?.is_bot || !/^[a-z0-9_]{2,29}bot$/i.test(username)) throw Error();
+    if (username.toLowerCase()!==BOT_USERNAME.toLowerCase()) {
+      console.warn("BOT_USERNAME differs from Telegram getMe. Using the invoice bot name.");
+    }
+    BOT_USERNAME=username;
+    botVerified=true;
+  } catch {
+    console.warn("Telegram bot identity unavailable. Retrying in one minute.");
+    setTimeout(syncBotName,60_000).unref();
+  }
+}
 
 const PLANS = {
   start: {
@@ -2787,7 +2828,7 @@ async function handleTgUpdate(update) {
   await sendWelcomeCard(chatId, msg.from, user);
 }
 
-app.post("/api/metrics", async (req, res) => {
+app.post("/api/metrics", metricsLimiter, smallJson, async (req, res) => {
   const event = req.body?.event;
   if (!["open", "render_started", "render_completed", "render_failed", "save_requested"].includes(event))
     return res.sendStatus(400);
@@ -2806,7 +2847,7 @@ app.get("/api/me", async (req, res) => {
       credits: 0,
       plan: "free",
       referrals: 0,
-      botUsername: BOT_USERNAME,
+      botUsername: BOT_USERNAME, botVerified,
     });
   }
   const { user } = await getOrCreateUser(tgUser.id);
@@ -2818,13 +2859,13 @@ app.get("/api/me", async (req, res) => {
     credits: user.credits || 0,
     plan: user.credits > 0 ? user.plan || "start" : "free",
     referrals: user.referrals || 0,
-    botUsername: BOT_USERNAME,
+    botUsername: BOT_USERNAME, botVerified,
   });
 });
 
 const EDIT_WINDOW_MS = 24 * 3600 * 1000;
 
-app.post("/api/exports/reserve", creditLimiter, async (req, res) => {
+app.post("/api/exports/reserve", creditLimiter, smallJson, async (req, res) => {
   const tgUser = resolveRequestUser(req);
   if (!tgUser?.id) {
     return res.status(401).json({ error: "Только для авторизованных пользователей ClipFarm" });
@@ -2922,7 +2963,7 @@ app.post("/api/exports/reserve", creditLimiter, async (req, res) => {
   return res.status(http).json(body);
 });
 
-app.post("/api/exports/release", creditLimiter, async (req, res) => {
+app.post("/api/exports/release", creditLimiter, smallJson, async (req, res) => {
   const tgUser = resolveRequestUser(req);
   if (!tgUser?.id) {
     return res.status(401).json({ error: "Только для авторизованных пользователей ClipFarm" });
@@ -2954,7 +2995,7 @@ app.post("/api/exports/release", creditLimiter, async (req, res) => {
   return res.json(payload);
 });
 
-app.post(["/api/exports/complete", "/api/credits/consume"], creditLimiter, async (req, res) => {
+app.post(["/api/exports/complete", "/api/credits/consume"], creditLimiter, smallJson, async (req, res) => {
   const tgUser = resolveRequestUser(req);
   if (!tgUser?.id) {
     return res.status(401).json({ error: "Только для авторизованных пользователей ClipFarm" });
@@ -3009,12 +3050,18 @@ app.post(["/api/exports/complete", "/api/credits/consume"], creditLimiter, async
 // ---------------- Bulletproof iOS / TMA MP4 Export & Telegram DM Delivery ----------------
 const rawMp4Middleware = express.raw({
   type: ["video/mp4", "application/octet-stream"],
-  limit: "35mb",
+  limit: "35mb", inflate:false,
 });
 
 const GUEST_MAX_EXPORT_BYTES = 25 * 1024 * 1024;
 
-app.post("/api/export/temp", exportLimiter, rawMp4Middleware, async (req, res) => {
+const guestMp4=express.raw({type:["video/mp4","application/octet-stream"],limit:"25mb",inflate:false});
+function parseTemp(req,res,next){
+  if(resolveRequestUser(req)?.id) return rawMp4Middleware(req,res,next);
+  if(!isTrustedBrowserRequest(req)) return res.status(403).json({error:"Открой студию ClipFarm"});
+  return guestMp4(req,res,next);
+}
+app.post("/api/export/temp", exportLimiter, uploadSlots, parseTemp, async (req, res) => {
   try {
     const tgUser = resolveRequestUser(req);
     if (!tgUser?.id && !isTrustedBrowserRequest(req)) {
@@ -3107,7 +3154,10 @@ app.get("/api/export/file/:id", async (req, res) => {
   }
 });
 
-app.post("/api/export/send-tg", exportLimiter, rawMp4Middleware, async (req, res) => {
+app.post("/api/export/send-tg", exportLimiter, uploadSlots, (req,res,next)=>{
+  if(!resolveRequestUser(req)?.id)return res.status(401).json({error:"Сначала войди через Telegram"});
+  return rawMp4Middleware(req,res,next);
+}, async (req, res) => {
   try {
     const tgUser = resolveRequestUser(req);
     if (!tgUser?.id) {
@@ -3168,30 +3218,28 @@ app.get("/api/tg/setup", tgSetupLimiter, async (req, res) => {
     }
     const hookUrl = `${PUBLIC_API_URL}/api/tg/webhook/${expected}`;
     const resp = await tgApi("setWebhook", { url: hookUrl, secret_token: expected });
-    res.json({ ok: true, webhookSet: resp?.ok, hookUrl });
+    res.json({ ok: true, webhookSet: resp?.ok });
   } catch (err) {
     res.status(502).json({ error: err?.message || String(err) });
   }
 });
 
-app.post("/api/tg/webhook/:secret", async (req, res) => {
-  const expected = getWebhookSecret();
-  const headerToken = String(req.headers["x-telegram-bot-api-secret-token"] || "");
-  const pathValid = Boolean(expected) && timingSafeEqualStr(req.params.secret, expected);
-  const headerValid = !headerToken || timingSafeEqualStr(headerToken, expected);
-  if (!pathValid || !headerValid) {
-    return res.sendStatus(403);
-  }
-  try {
-    await handleTgUpdate(req.body || {});
-    res.sendStatus(200);
-  } catch {
-    res.sendStatus(503);
-  }
+app.use((_req,res)=>res.status(404).json({error:"Маршрут не найден"}));
+app.use((err,_req,res,next)=>{
+  if(res.headersSent) return next(err);
+  const code=[400,403,413,415].includes(err.status)?err.status:500;
+  res.status(code).json({error:code===413?"Превышен размер данных":code===500?"Ошибка сервера":"Некорректный запрос"});
 });
 
 if (process.env.NODE_ENV !== "test") {
-  app.listen(PORT, () => {
+  void syncBotName();
+  setInterval(traffic.flush,60_000).unref();
+  const server=createServer({headersTimeout:12_000, requestTimeout:120_000,
+    keepAliveTimeout:5_000,connectionsCheckingInterval:5_000},app);
+  server.maxHeadersCount=80;
+  server.maxRequestsPerSocket=500;
+  server.maxConnections=400;
+  server.listen(PORT, () => {
     console.log(`ClipFarm API v4.0 listening on http://localhost:${PORT}`);
     if (BOT_TOKEN && (process.env.RENDER || process.env.AUTO_SET_WEBHOOK !== "0")) {
       loadLegoEmojiPack();
