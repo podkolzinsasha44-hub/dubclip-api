@@ -1146,12 +1146,36 @@ app.get("/api/radar/activity", clipsLimiter, async (req, res) => {
   }
 });
 
+const NOISE_CHAT_RE =
+  /https?:\/\/|t\.me\/|vk\.com\/|discord\.gg|^(донат|магазин|подписк|канал)\b|^(ку+|привет|здаров\p{L}*|хай|всем(\s+привет)?|пока|удачи)[!.)\s]*$|^(громче|тише|лагает|лаги|фпс|звук|эхо)[!?\s]*$|^[+\-12345\s]{1,4}$|^участвую[!.\s]*$/iu;
+
 const VOD_EMOTIONS = [
-  ["Смех", /(ха){2}|ахах|ору\b|ор[уу]+|kekw|lul|omegalul|смешн|😂|🤣/iu],
-  ["Шок", /ч[её]{2,}|чего+|жест[ьъ]|офиге|афиге|шок|wtf|как так|😱|🤯/iu],
-  ["Клипайте", /клип|нарезк|в тт|в тикток|в шортс/iu],
-  ["Восторг", /гений|легенд|база|машин|имба|pog|🔥|\b[wW]\b/u],
-  ["Провал", /сломал|кринж|позор|бан|слил|руин|\b[fF]\b|💀/u],
+  ["Клипайте", /клип|нарезк|в\s*тт|в\s*тикток|в\s*шортс|в\s*рилс|в\s*эдит|\bclipped?\b/iu, 1.8],
+  [
+    "Осуждаю",
+    /(?:^|[\s.,!?])(осу+|асу+|осужда\p{L}*|асужда\p{L}*|банворд\p{L}*|тос)(?=$|[\s.,!?])|\b(tos|banword)\b/iu,
+    1.5,
+  ],
+  [
+    "Смех",
+    /(ха|ах|пх|хп|вх|хв|ых){2,}|азаз|ору+|орнул|ржу+|угар|выпал|порвал|раз[ъь]?[её]б|рофл|кекв?|лол|\){2,}|\b(xdd\w*|xd+|icant|omegalul|lulw?|kekw?|rofl|lmao|ahaha+|pepelaugh)\b|😂|🤣|💀/iu,
+    1.2,
+  ],
+  [
+    "Шок",
+    /ч[её]{2,}|чего+|чзх|в\s+смысле|ебат[ьъ]|еба{2,}|бля+|пиздец|пздц|[ао]хуе|ахуй|жест[ьъ]|[ао]фиге|спалил|попался|удивил|\?{2,}|\b(caught|huh|aintnoway|aware|monkas|monkaw|sus|ayo|schizo|notlikethis|wtf|opa+)\b|😱|🤯/iu,
+    1.3,
+  ],
+  [
+    "Восторг",
+    /база|базирован|факт(ы|ит)?|жиза|легенд|гений|имба|прайм|машин|красав|разн[её]с|ж[её]стко|кино|изи|(?:^|[\s.,!?])(w+!?|ww+!?)(?=$|[\s.,!?])|\b(based|cinema|lethimcook|gigachad|goat|pog|poggers|ez|clap)\b|🔥|👑/iu,
+    1.1,
+  ],
+  [
+    "Провал",
+    /кринж|позор|анлак|тильт|слил|руин|хуйн|нахуй|минус|(?:^|[\s.,!?])(гг|нт|нц|0)(?=$|[\s.,!?])|\b(l+|f+|rip|unlucky|copium|clueless|diesofcringe|cringe)\b|\({3,}|🤡/iu,
+    1.1,
+  ],
 ];
 
 function formatTwitchHms(sec) {
@@ -1244,7 +1268,7 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
     }
     const fresh = String(req.query.fresh || "") === "1";
     const cached = !fresh ? await getCachedVodAnalysis(vodId).catch(() => null) : null;
-    if (cached && cached.version === 2) {
+    if (cached && cached.version === 3) {
       return res.json({ ok: true, cached: true, ...cached });
     }
     const metaRes = await fetch(TWITCH_GQL_URL, {
@@ -1325,7 +1349,7 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
               const node = e?.node;
               if (!node) continue;
               const txt = (node.message?.fragments || []).map((f) => f?.text || "").join("").trim();
-              if (!txt || txt.startsWith("!")) continue;
+              if (!txt || txt.startsWith("!") || NOISE_CHAT_RE.test(txt)) continue;
               const at = Number(node.contentOffsetSeconds ?? off);
               if (at < minOff) minOff = at;
               if (at > maxOff) maxOff = at;
@@ -1334,11 +1358,11 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
               allAuthors.add(uid);
               count++;
               let hitEmo = false;
-              for (const [label, rx] of VOD_EMOTIONS) {
+              for (const [label, rx, weight] of VOD_EMOTIONS) {
                 if (rx.test(txt)) {
-                  emotionHits++;
+                  emotionHits += weight;
                   hitEmo = true;
-                  catCounts.set(label, (catCounts.get(label) || 0) + 1);
+                  catCounts.set(label, (catCounts.get(label) || 0) + weight);
                 }
               }
               if (hitEmo) emoOffsets.push(at);
@@ -1458,7 +1482,7 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
                 const at = Number(node.contentOffsetSeconds ?? probeOff);
                 if (at < probeOff || at > m.peak + 8) continue;
                 const txt = (node.message?.fragments || []).map((f) => f?.text || "").join("").trim();
-                if (!txt || txt.startsWith("!")) continue;
+                if (!txt || txt.startsWith("!") || NOISE_CHAT_RE.test(txt)) continue;
                 const binKey = Math.floor(at / 2) * 2;
                 const cur = bins.get(binKey) || { count: 0, emoHits: 0 };
                 cur.count++;
@@ -1484,7 +1508,7 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
     }
 
     const payload = {
-      version: 2,
+      version: 3,
       vod: {
         id: String(video.id),
         title: video.title || "Запись стрима",

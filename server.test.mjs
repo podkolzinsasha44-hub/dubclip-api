@@ -564,6 +564,10 @@ describe("Release 4.6", () => {
         { atMs: 1500, user: "u1", text: "ОРУ" },
         { atMs: 1800, user: "u1", text: "спам 3" },
         { atMs: 2100, user: "u2", text: "КЛИПАЙТЕ" },
+        { atMs: 2400, user: "u4", text: "ку" },
+        { atMs: 2600, user: "u5", text: "громче" },
+        { atMs: 2700, user: "u6", text: "t.me/promo" },
+        { atMs: 2800, user: "u7", text: "+" },
         { atMs: 3000, user: "u3", text: "!commands" },
       ],
       5,
@@ -574,6 +578,18 @@ describe("Release 4.6", () => {
     assert.equal(buckets[0].laugh, 2);
     assert.equal(buckets[0].clipReq, 1);
     assert.equal("text" in buckets[0], false);
+
+    const slangBuckets = aggregateChatLines(
+      [
+        { atMs: 1000, user: "s1", text: "вхвхвх xdd" },
+        { atMs: 1200, user: "s2", text: "АСУ" },
+        { atMs: 1400, user: "s3", text: "WW факт" },
+      ],
+      5,
+    );
+    assert.equal(slangBuckets[0].laugh, 1);
+    assert.equal(slangBuckets[0].fail, 1);
+    assert.equal(slangBuckets[0].hype, 1);
 
     const { recordClipSnapshots, saveStreamBucket, sql } = await import("./store.mjs");
     await sql("INSERT INTO cf_clip_snapshots(slug,login,views,captured) VALUES ('s1','buster',100,now() - interval '1 hour')");
@@ -595,7 +611,7 @@ describe("Release 4.6", () => {
     assert.equal((await fetch(baseUrl + "/api/twitch/vod/abc/segment")).status, 400);
     const { saveVodAnalysis } = await import("./store.mjs");
     await saveVodAnalysis("9999999", "buster", {
-      version: 2,
+      version: 3,
       vod: { id: "9999999", title: "Test Stream", lengthSeconds: 3600 },
       analyzedMessages: 120,
       uniqueAuthors: 40,
