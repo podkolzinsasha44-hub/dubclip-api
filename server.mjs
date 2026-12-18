@@ -1373,46 +1373,109 @@ function fmtViews(n) {
   return String(n || 0);
 }
 
-async function editOrSend(chatId, messageId, text, replyMarkup) {
-  const payload = {
+// ---------------- LegoEmoji_by_fStikBot Custom Emoji Integration + 3D Banners ----------------
+const LEGO_EMOJI_SET_NAME = (process.env.LEGO_EMOJI_SET || "LegoEmoji_by_fStikBot").trim();
+let legoEmojiList = [];
+let legoEmojiLoaded = false;
+
+async function loadLegoEmojiPack() {
+  if (legoEmojiLoaded || !BOT_TOKEN || process.env.NODE_ENV === "test") return;
+  legoEmojiLoaded = true;
+  try {
+    const res = await tgApi("getStickerSet", { name: LEGO_EMOJI_SET_NAME });
+    if (res?.ok && Array.isArray(res.result?.stickers)) {
+      legoEmojiList = res.result.stickers
+        .filter((s) => s?.custom_emoji_id && s?.emoji)
+        .map((s) => ({ id: String(s.custom_emoji_id), alt: String(s.emoji) }));
+      console.log(`Loaded ${legoEmojiList.length} custom emojis from ${LEGO_EMOJI_SET_NAME}`);
+    }
+  } catch (err) {
+    console.error("Failed to load LegoEmoji pack:", err?.message || err);
+  }
+}
+
+function lego(slotIdx, fallbackEmoji = "⚡") {
+  if (!legoEmojiList.length) return fallbackEmoji;
+  const exact = legoEmojiList.find((item) => item.alt === fallbackEmoji);
+  const picked = exact || legoEmojiList[Math.abs(slotIdx) % legoEmojiList.length];
+  if (!picked?.id || !picked?.alt) return fallbackEmoji;
+  return `<tg-emoji emoji-id="${picked.id}">${picked.alt}</tg-emoji>`;
+}
+
+function botBannerUrl(key) {
+  const base = WEBAPP_URL.replace(/\/$/, "");
+  return `${base}/bot/${key}.jpg`;
+}
+
+async function sendOrEditPhotoCard(chatId, messageId, hasPhoto, bannerKey, caption, replyMarkup) {
+  const mediaUrl = botBannerUrl(bannerKey);
+  if (messageId && hasPhoto) {
+    const editRes = await tgApi("editMessageMedia", {
+      chat_id: chatId,
+      message_id: messageId,
+      media: {
+        type: "photo",
+        media: mediaUrl,
+        caption,
+        parse_mode: "HTML",
+      },
+      reply_markup: replyMarkup,
+    });
+    if (editRes?.ok) return editRes;
+  }
+  const photoRes = await tgApi("sendPhoto", {
     chat_id: chatId,
-    text,
+    photo: mediaUrl,
+    caption,
+    parse_mode: "HTML",
+    reply_markup: replyMarkup,
+  });
+  if (photoRes?.ok) return photoRes;
+  return tgApi("sendMessage", {
+    chat_id: chatId,
+    text: caption,
     parse_mode: "HTML",
     disable_web_page_preview: true,
     reply_markup: replyMarkup,
-  };
-  if (messageId) {
-    const res = await tgApi("editMessageText", { ...payload, message_id: messageId });
-    if (res?.ok) return res;
-  }
-  return tgApi("sendMessage", payload);
+  });
 }
 
-const GUIDE_TEXT =
-  "<b>БАЗА ВЫПЛАТ ЗА НАРЕЗКИ · 2026</b>\n\n" +
-  "<blockquote>Прямой авто-оплаты «за 1 000 просмотров» от RU-стримеров на постоянке сейчас нет. Реальные деньги в 2026 идут из трёх источников:</blockquote>\n\n" +
-  "1. <b>Whop Content Rewards / Klip Hub</b> — <code>$0.80–$2.00</code> за 1K просмотров (CPM) за клипы брендов, игр и подкастов.\n" +
-  "2. <b>Конкурсы RU-стримеров</b> (Buster, Evelone, Mellstroy) — разовые призовые пулы за лучшие вирусные ролики.\n" +
-  "3. <b>УБТ-воронка в свой Telegram</b> — залив 3–5 роликов 9:16 в день в TikTok / Shorts → перелив в канал → реклама, CPA, Stars.";
+function buildGuideText() {
+  return (
+    `${lego(0, "💰")} <b>БАЗА ВЫПЛАТ ЗА НАРЕЗКИ · 2026</b>\n\n` +
+    `${lego(1, "🌍")} <b>1. Международные биржи (белая оплата за 1K)</b>\n` +
+    `• <a href="https://whop.com/discover/content-rewards/">Whop Content Rewards</a> — <code>75–190 ₽ / 1K</code>\n` +
+    `• <a href="https://vyro.com/">Vyro</a> и <a href="https://whop.com/kliphub/">KlipHub</a> — <code>~95 ₽ / 1K</code>\n\n` +
+    `${lego(2, "🔥")} <b>2. 19 RU-стримеров (конкурсы и оклады)</b>\n` +
+    `• <a href="https://t.me/addlist/NahMlW1_NE42MjIy">Добавить папку 19 каналов в 1 клик</a>\n` +
+    `• Оклады топ-нарезчикам: <code>30 000–95 000 ₽/мес</code>\n\n` +
+    `${lego(3, "🎯")} <b>3. Баннерная реклама и УБТ</b>\n` +
+    `• Выкуп просмотров (CPM): <code>6–15 ₽ / 1K</code>\n` +
+    `• Партнёрки (1win, Vavada, PIN-UP, LGaming): от <code>2 000 ₽</code> за депозит или <code>30–60% RevShare</code>.\n\n` +
+    `Полные ссылки и пошаговый гайд — в закрепе ${REQUIRED_CHANNEL || "@knclips"}.`
+  );
+}
 
-const FAQ_TEXT =
-  "<b>FAQ И ПОДДЕРЖКА · CLIPFARM</b>\n\n" +
-  "<b>• Где рендерится видео?</b>\nПрямо у тебя в браузере (FFmpeg + Whisper RU), без очередей и ограничений по времени.\n\n" +
-  "<b>• Как работает «Вебка + Игра»?</b>\nВыделяешь вебку прямо пальцем/мышкой на кадре 16:9 — она ставится наверх, а игра на весь низ.\n\n" +
-  "<b>• Зачем фильтр 18+?</b>\nНейросеть проверяет кадры на обнажёнку/банворды до публикации, чтобы не словить бан в TikTok.\n\n" +
-  "<b>• Как убрать водяной знак бесплатно?</b>\nПригласи друга по реферальной ссылке (/ref) — получишь <b>+3 PRO-ролика</b>.\n\n" +
-  `Новости и обновления: ${REQUIRED_CHANNEL || "@knclips"}`;
+function buildFaqText() {
+  return (
+    `${lego(4, "❓")} <b>FAQ · CLIPFARM</b>\n\n` +
+    `${lego(0, "⚡")} <b>Где рендерится видео?</b>\nВ браузере (FFmpeg + Whisper RU), без очередей и VPN.\n\n` +
+    `${lego(1, "🧩")} <b>8 залипалок + Вебка</b>\n«Мельницы ×2», «Война блоков», «Плинко ×2», «Лазер-слайсер» и ручное выделение вебки.\n\n` +
+    `${lego(2, "🛡")} <b>Защита от теневого бана</b>\nИИ-фильтр 18+ сканирует 5 кадров + уникализация чистит метаданные.\n\n` +
+    `${lego(3, "🎁")} <b>Как убрать плашку бесплатно?</b>\nПригласи друга (/ref) — получишь <b>+3 PRO-ролика</b>.`
+  );
+}
 
 const TOP_STREAMERS_MENU = [
   [
-    { text: "Buster", callback_data: "top:buster" },
-    { text: "Evelone", callback_data: "top:evelone2004" },
-    { text: "Strogo", callback_data: "top:strogo" },
+    { text: "🔥 Buster", callback_data: "top:buster" },
+    { text: "⚡ Evelone", callback_data: "top:evelone2004" },
+    { text: "🎯 Strogo", callback_data: "top:strogo" },
   ],
   [
-    { text: "Zubarev", callback_data: "top:zubarefff" },
-    { text: "5opka", callback_data: "top:5opka" },
-    { text: "Bratishkin", callback_data: "top:bratishkinoff" },
+    { text: "🎬 Zubarev", callback_data: "top:zubarefff" },
+    { text: "🧱 5opka", callback_data: "top:5opka" },
+    { text: "👑 Bratishkin", callback_data: "top:bratishkinoff" },
   ],
   [{ text: "← Главное меню", callback_data: "main_menu" }],
 ];
@@ -1463,121 +1526,77 @@ function buildCabinetUrl(tgId) {
   return token ? `${base}/?key=${encodeURIComponent(token)}` : `${base}/`;
 }
 
-async function sendWelcomeCard(chatId, fromUser, user) {
+async function sendWelcomeCard(chatId, fromUser, user, messageId = null, hasPhoto = false) {
   const cabinetUrl = buildCabinetUrl(fromUser.id);
   const displayName = escapeHtml(fromUser.first_name || fromUser.username || "друг");
-  const bannerUrl = `${WEBAPP_URL.replace(/\/$/, "")}/bot-banner.png`;
+  const tier = (user.credits || 0) > 0 ? "PRO" : "Free";
   const caption =
-    `Приветствуем тебя, <b>${displayName}</b>! 👑\n\n` +
-    `<b>ClipFarm</b> — быстрая студия нарезки топ-клипов Twitch в TikTok / Shorts 9:16, которая работает в РФ без VPN и за 0₽.\n\n` +
-    `<a href="${cabinetUrl}">Ваш личный кабинет</a> — здесь студия, режим Вебка+Игра, 5 залипалок, ИИ-фильтр 18+ и баланс PRO.\n` +
-    `Ссылка постоянная и входит без пароля. Откройте её и добавьте в закладки браузера.\n\n` +
-    `• Первый ролик соберётся за 30 секунд.\n` +
-    `• Баланс: <b>${user.credits || 0} PRO</b> · Рефералов: <b>${user.referrals || 0}</b>\n\n` +
-    `🔐 Эта ссылка — ключ от вашего аккаунта. Никому её не пересылайте, даже в поддержку: поддержка никогда её не попросит.\n\n` +
-    `Потеряли ссылку? Напишите боту любое сообщение, и она придёт снова.`;
+    `${lego(0, "👑")} <b>CLIPFARM · СТУДИЯ 9:16</b>\n\n` +
+    `Привет, <b>${displayName}</b>! Собирай топ-клипы Twitch в готовые TikTok / Shorts за 30 секунд прямо с телефона (0₽, без VPN).\n\n` +
+    `${lego(1, "⚡")} <b>Вебка + Игра</b> и <b>8 залипалок</b> («Мельницы ×2», «Война блоков»)\n` +
+    `${lego(2, "🛡")} <b>ИИ-фильтр 18+</b> + авто-субтитры RU + твой PNG-баннер\n` +
+    `${lego(3, "🔑")} <a href="${cabinetUrl}">Личный кабинет в браузере</a> (вход без пароля)\n\n` +
+    `Тариф: <b>${tier}</b> · Баланс: <b>${user.credits || 0} PRO</b> · Друзей: <b>${user.referrals || 0}</b>`;
 
   const replyMarkup = {
     inline_keyboard: [
-      [{ text: "Открыть личный кабинет", url: cabinetUrl }],
-      [{ text: "Открыть внутри Telegram", web_app: { url: cabinetUrl } }],
+      [{ text: "⚡ Открыть студию в Telegram", web_app: { url: cabinetUrl } }],
+      [{ text: "🌐 Личный кабинет (Safari / ПК)", url: cabinetUrl }],
       [
-        { text: "Топ-клипы дня", callback_data: "top_menu" },
-        { text: "Тарифы PRO ⭐", callback_data: "buy_menu" },
+        { text: "🔥 Топ-клипы дня", callback_data: "top_menu" },
+        { text: "⭐ Тарифы PRO", callback_data: "buy_menu" },
       ],
       [
-        { text: "База выплат 2026", callback_data: "guide" },
-        { text: "+3 PRO за друга", callback_data: "ref" },
+        { text: "💰 База выплат", callback_data: "guide" },
+        { text: "🎁 +3 PRO за друга", callback_data: "ref" },
+      ],
+      [
+        { text: "👤 Профиль", callback_data: "profile" },
+        { text: "❓ FAQ", callback_data: "faq" },
       ],
     ],
   };
 
-  const photoRes = await tgApi("sendPhoto", {
-    chat_id: chatId,
-    photo: bannerUrl,
-    caption,
-    parse_mode: "HTML",
-    reply_markup: replyMarkup,
-  });
-
-  if (!photoRes?.ok) {
-    await tgApi("sendMessage", {
-      chat_id: chatId,
-      text: caption,
-      parse_mode: "HTML",
-      disable_web_page_preview: true,
-      reply_markup: replyMarkup,
-    });
-  }
+  await sendOrEditPhotoCard(chatId, messageId, hasPhoto, "welcome", caption, replyMarkup);
 }
 
-async function sendMainMenu(chatId, user, messageId = null) {
-  const tier = (user.credits || 0) > 0 ? "PRO" : "Free";
-  const text =
-    "<b>CLIPFARM · СТУДИЯ НАРЕЗКИ 9:16</b>\n\n" +
-    "<blockquote>Топ-клипы Twitch → готовые TikTok / Shorts / Reels за 30 секунд прямо в браузере.</blockquote>\n\n" +
-    "• <b>Вебка + Игра</b> — ручное выделение вебки на кадре\n" +
-    "• <b>5 залипалок</b> + авто-субтитры Whisper RU\n" +
-    "• <b>ИИ-фильтр 18+</b> — защита от теневого бана TikTok\n\n" +
-    `Тариф: <b>${tier}</b> · Баланс PRO: <b>${user.credits || 0}</b> · Друзей: <b>${user.referrals || 0}</b>`;
+async function sendPlansMenu(chatId, messageId = null, hasPhoto = false) {
+  const caption =
+    `${lego(0, "⭐")} <b>ТАРИФЫ CLIPFARM PRO</b>\n\n` +
+    `<blockquote>Убирают плашку <code>@clipfarm_app_bot</code> и дают приоритетную уникализацию. Оплата в Telegram Stars (⭐).</blockquote>\n\n` +
+    `${lego(1, "🟢")} <b>Старт</b> — 15 PRO-роликов · <code>150 ⭐</code> (10 ⭐/шт)\n` +
+    `${lego(2, "🟡")} <b>Соло</b> — 60 PRO-роликов · <code>350 ⭐</code> (5.8 ⭐/шт)\n` +
+    `${lego(3, "🔴")} <b>Ферма</b> — 200 PRO-роликов · <code>900 ⭐</code> (4.5 ⭐/шт)`;
 
-  await editOrSend(chatId, messageId, text, {
+  await sendOrEditPhotoCard(chatId, messageId, hasPhoto, "pro", caption, {
     inline_keyboard: [
-      [{ text: "Открыть студию ClipFarm", web_app: { url: WEBAPP_URL } }],
-      [
-        { text: "Топ-клипы дня", callback_data: "top_menu" },
-        { text: "Тарифы PRO ⭐", callback_data: "buy_menu" },
-      ],
-      [
-        { text: "Профиль", callback_data: "profile" },
-        { text: "База выплат 2026", callback_data: "guide" },
-      ],
-      [
-        { text: "+3 PRO за друга", callback_data: "ref" },
-        { text: "FAQ", callback_data: "faq" },
-      ],
-    ],
-  });
-}
-
-async function sendPlansMenu(chatId, messageId = null) {
-  const text =
-    "<b>ТАРИФЫ CLIPFARM PRO</b>\n\n" +
-    "<blockquote>Снимают водяной знак <code>@clipfarm_app_bot</code> и активируют приоритетную уникализацию. Оплата в Telegram Stars (⭐).</blockquote>\n\n" +
-    "• <b>Старт</b> — 15 PRO-роликов · <code>150 ⭐</code> (10 ⭐/рол.)\n" +
-    "• <b>Соло</b> — 60 PRO-роликов · <code>350 ⭐</code> (5.8 ⭐/рол.)\n" +
-    "• <b>Ферма</b> — 200 PRO-роликов · <code>900 ⭐</code> (4.5 ⭐/рол.)";
-
-  await editOrSend(chatId, messageId, text, {
-    inline_keyboard: [
-      [{ text: "Старт · 15 роликов — 150 ⭐", callback_data: "buy:start" }],
-      [{ text: "Соло · 60 роликов — 350 ⭐", callback_data: "buy:solo" }],
-      [{ text: "Ферма · 200 роликов — 900 ⭐", callback_data: "buy:farm" }],
+      [{ text: "🟢 Старт · 15 PRO — 150 ⭐", callback_data: "buy:start" }],
+      [{ text: "🟡 Соло · 60 PRO — 350 ⭐", callback_data: "buy:solo" }],
+      [{ text: "🔴 Ферма · 200 PRO — 900 ⭐", callback_data: "buy:farm" }],
       [{ text: "← Главное меню", callback_data: "main_menu" }],
     ],
   });
 }
 
-async function sendProfileScreen(chatId, userId, user, messageId = null) {
+async function sendProfileScreen(chatId, userId, user, messageId = null, hasPhoto = false) {
   const refUrl = `https://t.me/${BOT_USERNAME}?start=ref_${userId}`;
-  const text =
-    "<b>ПРОФИЛЬ · CLIPFARM</b>\n\n" +
-    `ID: <code>${userId}</code>\n` +
-    `Тариф: <b>${(user.credits || 0) > 0 ? "PRO" : "Free"}</b>\n` +
-    `Баланс PRO-роликов: <b>${user.credits || 0}</b>\n` +
-    `Приглашено друзей: <b>${user.referrals || 0}</b>\n\n` +
-    `Реферальная ссылка (+3 PRO за друга):\n<code>${refUrl}</code>`;
+  const caption =
+    `${lego(0, "👤")} <b>ПРОФИЛЬ · CLIPFARM</b>\n\n` +
+    `ID: <code>${userId}</code> · Тариф: <b>${(user.credits || 0) > 0 ? "PRO" : "Free"}</b>\n` +
+    `${lego(1, "⭐")} Баланс: <b>${user.credits || 0} PRO</b> · Друзей: <b>${user.referrals || 0}</b>\n\n` +
+    `${lego(2, "🎁")} <b>+3 PRO бесплатно за каждого друга</b> (после подписки на ${REQUIRED_CHANNEL || "@knclips"}):\n` +
+    `<code>${refUrl}</code>`;
 
-  await editOrSend(chatId, messageId, text, {
+  await sendOrEditPhotoCard(chatId, messageId, hasPhoto, "profile", caption, {
     inline_keyboard: [
-      [{ text: "Поделиться ссылкой", url: `https://t.me/share/url?url=${encodeURIComponent(refUrl)}&text=${encodeURIComponent("Нарезай топ-клипы Twitch в TikTok 9:16 с вебкой и субтитрами бесплатно")}` }],
-      [{ text: "Пополнить PRO ⭐", callback_data: "buy_menu" }],
+      [{ text: "📤 Поделиться ссылкой", url: `https://t.me/share/url?url=${encodeURIComponent(refUrl)}&text=${encodeURIComponent("Собирай нарезки Twitch 9:16 с вебкой, залипалками и субтитрами за 30с бесплатно")}` }],
+      [{ text: "⭐ Пополнить PRO", callback_data: "buy_menu" }],
       [{ text: "← Главное меню", callback_data: "main_menu" }],
     ],
   });
 }
 
-async function sendTopClipsForStreamer(chatId, login, messageId = null) {
+async function sendTopClipsForStreamer(chatId, login, messageId = null, hasPhoto = false) {
   let data = await fetchTwitchClips(login, "LAST_WEEK", 5);
   let periodLabel = "за неделю";
   if (!data || data.clips.length === 0) {
@@ -1589,7 +1608,7 @@ async function sendTopClipsForStreamer(chatId, login, messageId = null) {
     periodLabel = "за всё время";
   }
   if (!data || data.clips.length === 0) {
-    await editOrSend(chatId, messageId, `Клипы для <b>${escapeHtml(login)}</b> не найдены.`, {
+    await sendOrEditPhotoCard(chatId, messageId, hasPhoto, "topclips", `Клипы для <b>${escapeHtml(login)}</b> не найдены.`, {
       inline_keyboard: [[{ text: "← К стримерам", callback_data: "top_menu" }]],
     });
     return;
@@ -1603,15 +1622,17 @@ async function sendTopClipsForStreamer(chatId, login, messageId = null) {
 
   const clipButtons = data.clips.slice(0, 3).map((c, idx) => [
     {
-      text: `Открыть #${idx + 1} в студии`,
+      text: `⚡ Открыть #${idx + 1} в студии`,
       web_app: { url: `${WEBAPP_URL}?login=${encodeURIComponent(login)}&clip=${encodeURIComponent(c.slug)}` },
     },
   ]);
 
-  await editOrSend(
+  await sendOrEditPhotoCard(
     chatId,
     messageId,
-    `<b>ТОП-5 КЛИПОВ · ${escapeHtml(data.displayName)}</b> (${periodLabel})\n\n${lines.join("\n\n")}`,
+    hasPhoto,
+    "topclips",
+    `${lego(0, "🔥")} <b>ТОП-5 КЛИПОВ · ${escapeHtml(data.displayName)}</b> (${periodLabel})\n\n${lines.join("\n\n")}`,
     {
       inline_keyboard: [
         ...clipButtons,
@@ -1684,7 +1705,7 @@ async function handleTgUpdate(update) {
     }
     const chatId = cb.message?.chat?.id;
     const hasPhoto = Boolean(cb.message?.photo);
-    const messageId = hasPhoto ? null : cb.message?.message_id;
+    const messageId = cb.message?.message_id || null;
     const data = cb.data || "";
 
     if (data === "check_sub") {
@@ -1717,40 +1738,42 @@ async function handleTgUpdate(update) {
 
     if (data === "main_menu") {
       const { user } = await getOrCreateUser(cb.from.id);
-      if (hasPhoto || !messageId) {
-        return sendWelcomeCard(chatId, cb.from, user);
-      }
-      return sendMainMenu(chatId, user, messageId);
+      return sendWelcomeCard(chatId, cb.from, user, messageId, hasPhoto);
     }
-    if (data === "buy_menu") return sendPlansMenu(chatId, messageId);
+    if (data === "buy_menu") return sendPlansMenu(chatId, messageId, hasPhoto);
     if (data === "top_menu") {
-      return editOrSend(
+      return sendOrEditPhotoCard(
         chatId,
         messageId,
-        "<b>ТОП-КЛИПЫ ДНЯ</b>\n\nВыбери стримера — бот соберёт свежие клипы с кнопкой мгновенного запуска в студии:",
+        hasPhoto,
+        "topclips",
+        `${lego(0, "🔥")} <b>ТОП-КЛИПЫ ДНЯ</b>\n\nВыбери стримера — бот соберёт свежие клипы с кнопкой мгновенного запуска в студии:`,
         { inline_keyboard: TOP_STREAMERS_MENU }
       );
     }
     if (data.startsWith("top:")) {
       const targetLogin = data.slice(4).trim().toLowerCase();
       if (!/^[a-z0-9_]{2,30}$/.test(targetLogin)) return;
-      return sendTopClipsForStreamer(chatId, targetLogin, messageId);
+      return sendTopClipsForStreamer(chatId, targetLogin, messageId, hasPhoto);
     }
     if (data === "profile" || data === "ref") {
       const { user } = await getOrCreateUser(cb.from.id);
-      return sendProfileScreen(chatId, cb.from.id, user, messageId);
+      return sendProfileScreen(chatId, cb.from.id, user, messageId, hasPhoto);
     }
     if (data === "guide") {
       const ch = (REQUIRED_CHANNEL || "@knclips").replace(/^@/, "");
-      return editOrSend(chatId, messageId, GUIDE_TEXT, {
+      return sendOrEditPhotoCard(chatId, messageId, hasPhoto, "payouts", buildGuideText(), {
         inline_keyboard: [
-          [{ text: `Канал @${ch}`, url: `https://t.me/${ch}` }],
-          [{ text: "← Главное меню", callback_data: "main_menu" }],
+          [{ text: "📂 Папка 19 стримеров", url: "https://t.me/addlist/NahMlW1_NE42MjIy" }],
+          [
+            { text: `📢 Канал @${ch}`, url: `https://t.me/${ch}` },
+            { text: "← Меню", callback_data: "main_menu" },
+          ],
         ],
       });
     }
     if (data === "faq") {
-      return editOrSend(chatId, messageId, FAQ_TEXT, {
+      return sendOrEditPhotoCard(chatId, messageId, hasPhoto, "welcome", buildFaqText(), {
         inline_keyboard: [[{ text: "← Главное меню", callback_data: "main_menu" }]],
       });
     }
@@ -1828,10 +1851,12 @@ async function handleTgUpdate(update) {
 
   if (text.startsWith("/pro")) return sendPlansMenu(chatId);
   if (text.startsWith("/top")) {
-    return editOrSend(
+    return sendOrEditPhotoCard(
       chatId,
       null,
-      "<b>ТОП-КЛИПЫ ДНЯ</b>\n\nВыбери стримера:",
+      false,
+      "topclips",
+      `${lego(0, "🔥")} <b>ТОП-КЛИПЫ ДНЯ</b>\n\nВыбери стримера:`,
       { inline_keyboard: TOP_STREAMERS_MENU }
     );
   }
@@ -1840,12 +1865,19 @@ async function handleTgUpdate(update) {
     return sendProfileScreen(chatId, userId, user);
   }
   if (text.startsWith("/guide")) {
-    return editOrSend(chatId, null, GUIDE_TEXT, {
-      inline_keyboard: [[{ text: "← Главное меню", callback_data: "main_menu" }]],
+    const ch = (REQUIRED_CHANNEL || "@knclips").replace(/^@/, "");
+    return sendOrEditPhotoCard(chatId, null, false, "payouts", buildGuideText(), {
+      inline_keyboard: [
+        [{ text: "📂 Папка 19 стримеров", url: "https://t.me/addlist/NahMlW1_NE42MjIy" }],
+        [
+          { text: `📢 Канал @${ch}`, url: `https://t.me/${ch}` },
+          { text: "← Меню", callback_data: "main_menu" },
+        ],
+      ],
     });
   }
   if (text.startsWith("/faq")) {
-    return editOrSend(chatId, null, FAQ_TEXT, {
+    return sendOrEditPhotoCard(chatId, null, false, "welcome", buildFaqText(), {
       inline_keyboard: [[{ text: "← Главное меню", callback_data: "main_menu" }]],
     });
   }
@@ -2461,6 +2493,7 @@ if (process.env.NODE_ENV !== "test") {
   app.listen(PORT, () => {
     console.log(`ClipFarm API v4.0 listening on http://localhost:${PORT}`);
     if (BOT_TOKEN && (process.env.RENDER || process.env.AUTO_SET_WEBHOOK !== "0")) {
+      loadLegoEmojiPack();
       const expected = getWebhookSecret();
       if (expected) {
         const hookUrl = `${PUBLIC_API_URL}/api/tg/webhook/${expected}`;
