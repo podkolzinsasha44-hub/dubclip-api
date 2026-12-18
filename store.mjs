@@ -27,6 +27,10 @@ ALTER TABLE cf_jobs ADD COLUMN IF NOT EXISTS expires_at timestamptz;
 CREATE INDEX IF NOT EXISTS cf_usage ON cf_jobs(uid,day,mode);
 CREATE TABLE IF NOT EXISTS cf_metrics(day date, event text, hits bigint DEFAULT 1, PRIMARY KEY(day,event));
 CREATE TABLE IF NOT EXISTS cf_support(id bigserial PRIMARY KEY, uid text NOT NULL, created timestamptz DEFAULT now(), closed boolean DEFAULT false);
+CREATE TABLE IF NOT EXISTS cf_clip_snapshots(slug text NOT NULL, login text NOT NULL, views integer NOT NULL, captured timestamptz DEFAULT now());
+CREATE INDEX IF NOT EXISTS cf_clip_snap_idx ON cf_clip_snapshots(slug, captured DESC);
+CREATE TABLE IF NOT EXISTS cf_stream_buckets(login text NOT NULL, stream_key text NOT NULL, bucket_sec integer NOT NULL, messages integer NOT NULL, unique_users integer NOT NULL, laugh integer NOT NULL, shock integer NOT NULL, clip_req integer NOT NULL, hype integer NOT NULL, fail integer NOT NULL, created timestamptz DEFAULT now(), PRIMARY KEY(login, stream_key, bucket_sec));
+CREATE TABLE IF NOT EXISTS cf_vod_analyses(vod_id text PRIMARY KEY, login text NOT NULL, payload jsonb NOT NULL, created timestamptz DEFAULT now());
 `;
 if (testing) await db.exec(schema);
 else await db.query(schema);
@@ -139,6 +143,86 @@ export async function releaseExpiredReservations(uid) {
     return expired.rows.length;
   });
 }
+export async function recordClipSnapshots(login, clips) {
+  if (!Array.isArray(clips) || !clips.length) return clips;
+  const cleanLogin = String(login || "").toLowerCase();
+  const prevRows = (
+    await sql(
+      "SELECT DISTINCT ON (slug) slug, views, captured FROM cf_clip_snapshots WHERE login=$1 ORDER BY slug, captured DESC",
+      [cleanLogin],
+    )
+  ).rows;
+  const prevMap = new Map(prevRows.map((r) => [r.slug, r]));
+  const now = Date.now();
+  const out = [];
+  for (const c of clips) {
+    const prev = prevMap.get(c.slug);
+    const views = Number(c.viewCount) || 0;
+    let viewsDelta = 0;
+    let viewsPerHour = 0;
+    const prevAgeMs = prev ? now - new Date(prev.captured).getTime() : Infinity;
+    if (prev) {
+      viewsDelta = Math.max(0, views - Number(prev.views || 0));
+      if (prevAgeMs >= 300_000) {
+        viewsPerHour = Math.round((viewsDelta * 3_600_000) / prevAgeMs);
+      }
+    }
+    if (!prev || prevAgeMs >= 300_000) {
+      await sql("INSERT INTO cf_clip_snapshots(slug, login, views) VALUES ($1,$2,$3)", [
+        c.slug,
+        cleanLogin,
+        views,
+      ]);
+    }
+    out.push({ ...c, viewsDelta, viewsPerHour });
+  }
+  return out;
+}
+
+export async function saveStreamBucket(b) {
+  await sql(
+    `INSERT INTO cf_stream_buckets(login, stream_key, bucket_sec, messages, unique_users, laugh, shock, clip_req, hype, fail)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+     ON CONFLICT (login, stream_key, bucket_sec)
+     DO UPDATE SET messages=excluded.messages, unique_users=excluded.unique_users, laugh=excluded.laugh, shock=excluded.shock, clip_req=excluded.clip_req, hype=excluded.hype, fail=excluded.fail`,
+    [
+      String(b.login || "").toLowerCase(),
+      String(b.streamKey || "live"),
+      Number(b.bucketSec) || 0,
+      Number(b.messages) || 0,
+      Number(b.uniqueUsers) || 0,
+      Number(b.laugh) || 0,
+      Number(b.shock) || 0,
+      Number(b.clipReq) || 0,
+      Number(b.hype) || 0,
+      Number(b.fail) || 0,
+    ],
+  );
+}
+
+export async function getStreamBuckets(login, limit = 120) {
+  const res = await sql(
+    "SELECT stream_key, bucket_sec, messages, unique_users, laugh, shock, clip_req, hype, fail, created FROM cf_stream_buckets WHERE login=$1 ORDER BY created DESC, bucket_sec DESC LIMIT $2",
+    [String(login || "").toLowerCase(), Math.min(360, Math.max(1, limit))],
+  );
+  return res.rows;
+}
+
+export async function getCachedVodAnalysis(vodId) {
+  const res = await sql(
+    "SELECT payload FROM cf_vod_analyses WHERE vod_id=$1 AND created > now() - interval '24 hours'",
+    [String(vodId)],
+  );
+  return res.rows[0]?.payload || null;
+}
+
+export async function saveVodAnalysis(vodId, login, payload) {
+  await sql(
+    "INSERT INTO cf_vod_analyses(vod_id, login, payload, created) VALUES ($1,$2,$3,now()) ON CONFLICT(vod_id) DO UPDATE SET payload=excluded.payload, created=now()",
+    [String(vodId), String(login || "").toLowerCase(), JSON.stringify(payload)],
+  );
+}
+
 export async function closeTestStore() {
   if (testing) await db.close();
 }

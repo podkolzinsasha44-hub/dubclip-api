@@ -550,4 +550,54 @@ describe("Release 4.6", () => {
     const badClip = await fetch(baseUrl + "/api/twitch/clip/bad!slug");
     assert.equal(badClip.status, 400);
   });
+  it("anonymized chat aggregation, clip view snapshots, and /api/radar/activity", async () => {
+    const { aggregateChatLines } = await import("./chatCollector.mjs");
+    const buckets = aggregateChatLines(
+      [
+        { atMs: 1200, user: "u1", text: "АХАХАХА ОРУ" },
+        { atMs: 1500, user: "u1", text: "ОРУ" },
+        { atMs: 1800, user: "u1", text: "спам 3" },
+        { atMs: 2100, user: "u2", text: "КЛИПАЙТЕ" },
+        { atMs: 3000, user: "u3", text: "!commands" },
+      ],
+      5,
+    );
+    assert.equal(buckets.length, 1);
+    assert.equal(buckets[0].messages, 3);
+    assert.equal(buckets[0].uniqueUsers, 2);
+    assert.equal(buckets[0].laugh, 2);
+    assert.equal(buckets[0].clipReq, 1);
+    assert.equal("text" in buckets[0], false);
+
+    const { recordClipSnapshots, saveStreamBucket, sql } = await import("./store.mjs");
+    await sql("INSERT INTO cf_clip_snapshots(slug,login,views,captured) VALUES ('s1','buster',100,now() - interval '1 hour')");
+    const enriched = await recordClipSnapshots("buster", [{ slug: "s1", viewCount: 250 }]);
+    assert.equal(enriched[0].viewsDelta, 150);
+    assert.ok(enriched[0].viewsPerHour >= 140);
+
+    const emptyAct = await (await fetch(baseUrl + "/api/radar/activity?login=buster")).json();
+    assert.equal(emptyAct.ok, true);
+    assert.equal(emptyAct.available, false);
+
+    await saveStreamBucket({ login: "buster", streamKey: "live1", ...buckets[0] });
+    const fullAct = await (await fetch(baseUrl + "/api/radar/activity?login=buster")).json();
+    assert.equal(fullAct.available, true);
+    assert.equal(fullAct.buckets[0].laugh, 2);
+
+    assert.equal((await fetch(baseUrl + "/api/twitch/vods?login=bad!nick")).status, 400);
+    assert.equal((await fetch(baseUrl + "/api/twitch/vod/abc/analyze")).status, 400);
+    const { saveVodAnalysis } = await import("./store.mjs");
+    await saveVodAnalysis("9999999", "buster", {
+      vod: { id: "9999999", title: "Test Stream", lengthSeconds: 3600 },
+      analyzedMessages: 120,
+      uniqueAuthors: 40,
+      sampledPoints: 10,
+      timeline: [10, 80],
+      moments: [{ peak: 120, start: 95, end: 140, score: 92, ratio: 3.5, messages: 40, viewers: 25, title: "Смех" }],
+    });
+    const cachedVod = await (await fetch(baseUrl + "/api/twitch/vod/9999999/analyze")).json();
+    assert.equal(cachedVod.ok, true);
+    assert.equal(cachedVod.cached, true);
+    assert.equal(cachedVod.moments[0].score, 92);
+  });
 });

@@ -129,7 +129,19 @@ const tgSetupLimiter = createRateLimiter({
   message: "Слишком много попыток настройки webhook.",
 });
 const tgUserThrottle = createUserThrottle({ windowMs: 30_000, max: 14 });
-import { loadUsers, saveUsers, userStateQueue, sql, usage, moscowDay, releaseExpiredReservations } from "./store.mjs";
+import {
+  loadUsers,
+  saveUsers,
+  userStateQueue,
+  sql,
+  usage,
+  moscowDay,
+  releaseExpiredReservations,
+  recordClipSnapshots,
+  getStreamBuckets,
+  getCachedVodAnalysis,
+  saveVodAnalysis,
+} from "./store.mjs";
 const clipsCache = createTtlCache({ ttlMs: 120_000, maxEntries: 200 });
 
 function isTrustedBrowserRequest(req) {
@@ -1060,6 +1072,11 @@ app.get("/api/twitch/clips", clipsLimiter, async (req, res) => {
         fallbackUsed: false,
         clips: merged,
       };
+      try {
+        mixPayload.clips = await recordClipSnapshots(login, mixPayload.clips);
+      } catch {
+        // Non-blocking snapshot enrichment
+      }
       clipsCache.set(cacheKey, mixPayload);
       return res.json(mixPayload);
     }
@@ -1095,10 +1112,328 @@ app.get("/api/twitch/clips", clipsLimiter, async (req, res) => {
       fallbackUsed: actualPeriod !== requestedPeriod,
       clips: data.clips,
     };
+    try {
+      responsePayload.clips = await recordClipSnapshots(login, responsePayload.clips);
+    } catch {
+      // Non-blocking snapshot enrichment
+    }
     clipsCache.set(cacheKey, responsePayload);
     res.json(responsePayload);
   } catch (err) {
     res.status(500).json({ error: `Ошибка Twitch: ${err?.message || String(err)}` });
+  }
+});
+
+app.get("/api/radar/activity", clipsLimiter, async (req, res) => {
+  try {
+    const rawLogin = String(req.query.login || "")
+      .trim()
+      .toLowerCase()
+      .replace(/^@/, "");
+    const login = STREAMER_ALIASES[rawLogin] || rawLogin;
+    if (!/^[a-z0-9_]{2,30}$/.test(login)) {
+      return res.status(400).json({ error: "Некорректный Twitch-ник" });
+    }
+    const buckets = await getStreamBuckets(login, 120);
+    return res.json({
+      ok: true,
+      login,
+      available: buckets.length > 0,
+      buckets,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: `Ошибка чтения активности: ${err?.message || String(err)}` });
+  }
+});
+
+const VOD_EMOTIONS = [
+  ["Смех", /(ха){2}|ахах|ору\b|ор[уу]+|kekw|lul|omegalul|смешн|😂|🤣/iu],
+  ["Шок", /ч[её]{2,}|чего+|жест[ьъ]|офиге|афиге|шок|wtf|как так|😱|🤯/iu],
+  ["Клипайте", /клип|нарезк|в тт|в тикток|в шортс/iu],
+  ["Восторг", /гений|легенд|база|машин|имба|pog|🔥|\b[wW]\b/u],
+  ["Провал", /сломал|кринж|позор|бан|слил|руин|\b[fF]\b|💀/u],
+];
+
+function formatTwitchHms(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  return `${h}h${m}m${rem}s`;
+}
+
+app.get("/api/twitch/vods", clipsLimiter, async (req, res) => {
+  try {
+    const rawLogin = String(req.query.login || "")
+      .trim()
+      .toLowerCase()
+      .replace(/^@/, "");
+    const login = STREAMER_ALIASES[rawLogin] || rawLogin;
+    if (!/^[a-z0-9_]{2,30}$/.test(login)) {
+      return res.status(400).json({ error: "Некорректный Twitch-ник" });
+    }
+    const cacheKey = `vods:${login}`;
+    const cached = clipsCache.get(cacheKey);
+    if (cached) {
+      res.setHeader("X-Cache", "HIT");
+      return res.json(cached);
+    }
+    const gqlRes = await fetch(TWITCH_GQL_URL, {
+      method: "POST",
+      signal: AbortSignal.timeout(12_000),
+      headers: { "Client-ID": TWITCH_CLIENT_ID, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        query: `query($login:String!){
+          user(login:$login){
+            displayName
+            profileImageURL(width:70)
+            videos(first:12,types:[ARCHIVE],sort:TIME){
+              edges{
+                node{
+                  id
+                  title
+                  lengthSeconds
+                  viewCount
+                  createdAt
+                  previewThumbnailURL(width:320,height:180)
+                  game{ name }
+                }
+              }
+            }
+          }
+        }`,
+        variables: { login },
+      }),
+    });
+    if (!gqlRes.ok) throw new Error(`Twitch GQL ${gqlRes.status}`);
+    const json = await gqlRes.json();
+    const user = json?.data?.user;
+    if (!user) return res.status(404).json({ error: `Канал "${login}" не найден на Twitch` });
+    const vods = (user.videos?.edges || [])
+      .map((e) => e?.node)
+      .filter(Boolean)
+      .map((v) => ({
+        id: String(v.id),
+        title: v.title || "Запись стрима",
+        lengthSeconds: Number(v.lengthSeconds) || 0,
+        viewCount: Number(v.viewCount) || 0,
+        createdAt: v.createdAt || "",
+        thumbnailURL: v.previewThumbnailURL || "",
+        game: v.game?.name || "",
+        url: `https://www.twitch.tv/videos/${v.id}`,
+      }));
+    const payload = {
+      ok: true,
+      login,
+      displayName: user.displayName || login,
+      avatarUrl: user.profileImageURL || "",
+      vods,
+    };
+    clipsCache.set(cacheKey, payload);
+    return res.json(payload);
+  } catch (err) {
+    return res.status(500).json({ error: `Ошибка загрузки записей: ${err?.message || String(err)}` });
+  }
+});
+
+app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
+  try {
+    const vodId = String(req.params.id || "").trim();
+    if (!/^\d{6,16}$/.test(vodId)) {
+      return res.status(400).json({ error: "Некорректный ID трансляции Twitch" });
+    }
+    const cached = await getCachedVodAnalysis(vodId).catch(() => null);
+    if (cached) {
+      return res.json({ ok: true, cached: true, ...cached });
+    }
+    const metaRes = await fetch(TWITCH_GQL_URL, {
+      method: "POST",
+      signal: AbortSignal.timeout(12_000),
+      headers: { "Client-ID": TWITCH_CLIENT_ID, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        query: `query($id:ID!){
+          video(id:$id){
+            id
+            title
+            lengthSeconds
+            viewCount
+            createdAt
+            previewThumbnailURL(width:320,height:180)
+            owner{ login displayName }
+            game{ name }
+          }
+        }`,
+        variables: { id: vodId },
+      }),
+    });
+    if (!metaRes.ok) throw new Error(`Twitch GQL ${metaRes.status}`);
+    const metaJson = await metaRes.json();
+    const video = metaJson?.data?.video;
+    if (!video) return res.status(404).json({ error: "Запись стрима не найдена или удалена" });
+
+    const lengthSeconds = Math.max(60, Number(video.lengthSeconds) || 0);
+    const login = String(video.owner?.login || "streamer").toLowerCase();
+    const step = Math.max(45, Math.floor(lengthSeconds / 72));
+    const offsets = [];
+    for (let t = Math.min(60, Math.floor(lengthSeconds / 10)); t < lengthSeconds - 20 && offsets.length < 75; t += step) {
+      offsets.push(t);
+    }
+    if (!offsets.length) offsets.push(Math.floor(lengthSeconds / 2));
+
+    const samples = [];
+    let analyzedMessages = 0;
+    const allAuthors = new Set();
+
+    for (let i = 0; i < offsets.length; i += 8) {
+      const batch = offsets.slice(i, i + 8);
+      const batchRes = await Promise.all(
+        batch.map(async (off) => {
+          try {
+            const cRes = await fetch(TWITCH_GQL_URL, {
+              method: "POST",
+              signal: AbortSignal.timeout(10_000),
+              headers: { "Client-ID": TWITCH_CLIENT_ID, "Content-Type": "application/json" },
+              body: JSON.stringify({
+                query: `query($id:ID!,$off:Int!){
+                  video(id:$id){
+                    comments(contentOffsetSeconds:$off){
+                      edges{
+                        node{
+                          contentOffsetSeconds
+                          commenter{ id }
+                          message{ fragments{ text } }
+                        }
+                      }
+                    }
+                  }
+                }`,
+                variables: { id: vodId, off },
+              }),
+            });
+            if (!cRes.ok) return null;
+            const cJson = await cRes.json();
+            const edges = cJson?.data?.video?.comments?.edges || [];
+            const users = new Set();
+            const catCounts = new Map();
+            let count = 0;
+            let emotionHits = 0;
+            let minOff = off;
+            let maxOff = off;
+            for (const e of edges) {
+              const node = e?.node;
+              if (!node) continue;
+              const txt = (node.message?.fragments || []).map((f) => f?.text || "").join("").trim();
+              if (!txt || txt.startsWith("!")) continue;
+              const at = Number(node.contentOffsetSeconds ?? off);
+              if (at < minOff) minOff = at;
+              if (at > maxOff) maxOff = at;
+              const uid = String(node.commenter?.id || txt);
+              users.add(uid);
+              allAuthors.add(uid);
+              count++;
+              for (const [label, rx] of VOD_EMOTIONS) {
+                if (rx.test(txt)) {
+                  emotionHits++;
+                  catCounts.set(label, (catCounts.get(label) || 0) + 1);
+                }
+              }
+            }
+            analyzedMessages += count;
+            const spanSec = Math.max(2, maxOff - minOff);
+            const rate = count / spanSec;
+            let emotion = "";
+            let bestVal = 0;
+            for (const [label, val] of catCounts.entries()) {
+              if (val > bestVal) {
+                bestVal = val;
+                emotion = label;
+              }
+            }
+            return { offset: off, count, uniqueUsers: users.size, rate, emotionHits, emotion };
+          } catch {
+            return null;
+          }
+        }),
+      );
+      for (const s of batchRes) if (s) samples.push(s);
+    }
+
+    const rates = samples.map((s) => s.rate).sort((a, b) => a - b);
+    const medianRate = rates.length ? rates[Math.floor(rates.length / 2)] : 0.2;
+    const maxRate = Math.max(0.5, ...rates);
+
+    const timeline = Array.from({ length: 100 }, (_, idx) => {
+      const target = (idx / 100) * lengthSeconds;
+      let nearest = samples[0];
+      let bestDist = Infinity;
+      for (const s of samples) {
+        const d = Math.abs(s.offset - target);
+        if (d < bestDist) {
+          bestDist = d;
+          nearest = s;
+        }
+      }
+      return nearest ? Math.min(100, Math.max(4, Math.round((nearest.rate / maxRate) * 100))) : 4;
+    });
+
+    const scored = samples
+      .map((s) => {
+        const ratio = s.rate / Math.max(0.15, medianRate);
+        const score = Math.min(
+          100,
+          Math.round(28 * Math.log2(ratio + 1) + Math.min(30, s.emotionHits * 2.5) + Math.min(20, s.uniqueUsers * 0.6)),
+        );
+        const start = Math.max(0, s.offset - 25);
+        const end = Math.min(lengthSeconds, s.offset + 20);
+        return {
+          peak: s.offset,
+          start,
+          end,
+          score,
+          ratio: Number(ratio.toFixed(1)),
+          messages: s.count,
+          viewers: s.uniqueUsers,
+          emotion: s.emotion || undefined,
+          title: s.emotion
+            ? `${s.emotion} в чате (×${ratio.toFixed(1)})`
+            : `Всплеск чата (×${ratio.toFixed(1)})`,
+          twitchUrl: `https://www.twitch.tv/videos/${vodId}?t=${formatTwitchHms(start)}`,
+        };
+      })
+      .sort((a, b) => b.score - a.score);
+
+    const moments = [];
+    for (const m of scored) {
+      if (moments.every((x) => Math.abs(x.peak - m.peak) >= 60)) {
+        moments.push(m);
+        if (moments.length === 15) break;
+      }
+    }
+
+    const payload = {
+      vod: {
+        id: String(video.id),
+        title: video.title || "Запись стрима",
+        lengthSeconds,
+        viewCount: Number(video.viewCount) || 0,
+        createdAt: video.createdAt || "",
+        thumbnailURL: video.previewThumbnailURL || "",
+        login,
+        displayName: video.owner?.displayName || login,
+        game: video.game?.name || "",
+        url: `https://www.twitch.tv/videos/${video.id}`,
+      },
+      analyzedMessages,
+      uniqueAuthors: allAuthors.size,
+      sampledPoints: samples.length,
+      timeline,
+      moments,
+    };
+
+    await saveVodAnalysis(vodId, login, payload).catch(() => {});
+    return res.json({ ok: true, cached: false, ...payload });
+  } catch (err) {
+    return res.status(500).json({ error: `Ошибка разбора трансляции: ${err?.message || String(err)}` });
   }
 });
 
