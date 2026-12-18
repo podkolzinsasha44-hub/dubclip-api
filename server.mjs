@@ -1520,7 +1520,7 @@ const VOD_ALLOWED_SUFFIXES = [
   "akamaized.net",
   "fastly.net",
 ];
-const MAX_VOD_SEG_BYTES = 40 * 1024 * 1024;
+const MAX_VOD_SEG_BYTES = 45 * 1024 * 1024;
 
 app.get("/api/twitch/vod/:id/segment", mediaProxyLimiter, async (req, res) => {
   const controller = new AbortController();
@@ -1576,13 +1576,19 @@ app.get("/api/twitch/vod/:id/segment", mediaProxyLimiter, async (req, res) => {
     const segments = [];
     let accTime = 0;
     let pendingDur = 0;
+    let currentMapUrl = "";
     for (const l of pLines) {
-      if (l.startsWith("#EXTINF:")) {
+      if (l.startsWith("#EXT-X-MAP:")) {
+        const uriMatch = l.match(/URI="([^"]+)"/i);
+        if (uriMatch?.[1]) {
+          currentMapUrl = new URL(uriMatch[1], varCheck.url).href;
+        }
+      } else if (l.startsWith("#EXTINF:")) {
         pendingDur = Number(l.slice(8).split(",")[0]) || 10;
       } else if (l && !l.startsWith("#")) {
         const segDur = pendingDur || 10;
         const absUrl = new URL(l, varCheck.url).href;
-        segments.push({ start: accTime, end: accTime + segDur, dur: segDur, url: absUrl });
+        segments.push({ start: accTime, end: accTime + segDur, dur: segDur, url: absUrl, mapUrl: currentMapUrl });
         accTime += segDur;
         pendingDur = 0;
       }
@@ -1595,9 +1601,22 @@ app.get("/api/twitch/vod/:id/segment", mediaProxyLimiter, async (req, res) => {
     }
 
     const actualStart = picked[0].start;
+    const mapUrl = picked[0].mapUrl || "";
     let actualDuration = 0;
     const chunks = [];
     let totalBytes = 0;
+
+    if (mapUrl) {
+      const mCheck = validateAllowedHttpsUrl(mapUrl, { hostSuffixes: VOD_ALLOWED_SUFFIXES });
+      if (!mCheck.ok) {
+        return res.status(403).json({ error: `Хост init-сегмента не разрешён: ${mCheck.reason}` });
+      }
+      const initRes = await fetch(mCheck.url, { signal: controller.signal });
+      if (!initRes.ok) throw new Error(`Init segment ${initRes.status}`);
+      const initBuf = Buffer.from(await initRes.arrayBuffer());
+      chunks.push(initBuf);
+      totalBytes += initBuf.length;
+    }
 
     for (let i = 0; i < picked.length; i += 3) {
       const batch = picked.slice(i, i + 3);
@@ -1619,14 +1638,15 @@ app.get("/api/twitch/vod/:id/segment", mediaProxyLimiter, async (req, res) => {
       if (totalBytes >= MAX_VOD_SEG_BYTES) break;
     }
 
-    if (!chunks.length) {
-      return res.status(413).json({ error: "Фрагмент превышает лимит 40 МБ" });
+    if (!chunks.length || actualDuration <= 0) {
+      return res.status(413).json({ error: "Фрагмент превышает лимит 45 МБ" });
     }
 
-    res.setHeader("Content-Type", "video/mp2t");
-    res.setHeader("Access-Control-Expose-Headers", "X-Segment-Start, X-Segment-Duration");
+    res.setHeader("Content-Type", mapUrl ? "video/mp4" : "video/mp2t");
+    res.setHeader("Access-Control-Expose-Headers", "X-Segment-Start, X-Segment-Duration, X-Segment-Format");
     res.setHeader("X-Segment-Start", String(Math.round(actualStart)));
     res.setHeader("X-Segment-Duration", String(Math.max(5, Math.round(actualDuration))));
+    res.setHeader("X-Segment-Format", mapUrl ? "mp4" : "ts");
     return res.send(Buffer.concat(chunks));
   } catch (err) {
     if (err?.name === "AbortError") {
