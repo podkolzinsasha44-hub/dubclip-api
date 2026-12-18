@@ -1242,8 +1242,9 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
     if (!/^\d{6,16}$/.test(vodId)) {
       return res.status(400).json({ error: "Некорректный ID трансляции Twitch" });
     }
-    const cached = await getCachedVodAnalysis(vodId).catch(() => null);
-    if (cached) {
+    const fresh = String(req.query.fresh || "") === "1";
+    const cached = !fresh ? await getCachedVodAnalysis(vodId).catch(() => null) : null;
+    if (cached && cached.version === 2) {
       return res.json({ ok: true, cached: true, ...cached });
     }
     const metaRes = await fetch(TWITCH_GQL_URL, {
@@ -1315,6 +1316,7 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
             const edges = cJson?.data?.video?.comments?.edges || [];
             const users = new Set();
             const catCounts = new Map();
+            const emoOffsets = [];
             let count = 0;
             let emotionHits = 0;
             let minOff = off;
@@ -1331,12 +1333,15 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
               users.add(uid);
               allAuthors.add(uid);
               count++;
+              let hitEmo = false;
               for (const [label, rx] of VOD_EMOTIONS) {
                 if (rx.test(txt)) {
                   emotionHits++;
+                  hitEmo = true;
                   catCounts.set(label, (catCounts.get(label) || 0) + 1);
                 }
               }
+              if (hitEmo) emoOffsets.push(at);
             }
             analyzedMessages += count;
             const spanSec = Math.max(2, maxOff - minOff);
@@ -1349,7 +1354,11 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
                 emotion = label;
               }
             }
-            return { offset: off, count, uniqueUsers: users.size, rate, emotionHits, emotion };
+            emoOffsets.sort((a, b) => a - b);
+            const samplePeak = emoOffsets.length
+              ? Math.round(emoOffsets[Math.floor(emoOffsets.length / 2)])
+              : Math.round((minOff + maxOff) / 2);
+            return { offset: off, peak: samplePeak, count, uniqueUsers: users.size, rate, emotionHits, emotion };
           } catch {
             return null;
           }
@@ -1383,10 +1392,10 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
           100,
           Math.round(28 * Math.log2(ratio + 1) + Math.min(30, s.emotionHits * 2.5) + Math.min(20, s.uniqueUsers * 0.6)),
         );
-        const start = Math.max(0, s.offset - 25);
-        const end = Math.min(lengthSeconds, s.offset + 20);
+        const start = Math.max(0, s.peak - 35);
+        const end = Math.min(lengthSeconds, s.peak + 15);
         return {
-          peak: s.offset,
+          peak: s.peak,
           start,
           end,
           score,
@@ -1410,7 +1419,72 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
       }
     }
 
+    // Onset refinement pass: find where the chat reaction actually started (not the middle of the spam)
+    const DEFAULT_TWITCH_LAG = 10;
+    for (let i = 0; i < moments.length; i += 5) {
+      const batch = moments.slice(i, i + 5);
+      await Promise.all(
+        batch.map(async (m) => {
+          const probeOff = Math.max(0, m.peak - 35);
+          let burstStart = Math.max(0, m.peak - 8);
+          try {
+            const pRes = await fetch(TWITCH_GQL_URL, {
+              method: "POST",
+              signal: AbortSignal.timeout(8_000),
+              headers: { "Client-ID": TWITCH_CLIENT_ID, "Content-Type": "application/json" },
+              body: JSON.stringify({
+                query: `query($id:ID!,$off:Int!){
+                  video(id:$id){
+                    comments(contentOffsetSeconds:$off){
+                      edges{
+                        node{
+                          contentOffsetSeconds
+                          message{ fragments{ text } }
+                        }
+                      }
+                    }
+                  }
+                }`,
+                variables: { id: vodId, off: probeOff },
+              }),
+            });
+            if (pRes.ok) {
+              const pJson = await pRes.json();
+              const edges = pJson?.data?.video?.comments?.edges || [];
+              const bins = new Map();
+              for (const e of edges) {
+                const node = e?.node;
+                if (!node) continue;
+                const at = Number(node.contentOffsetSeconds ?? probeOff);
+                if (at < probeOff || at > m.peak + 8) continue;
+                const txt = (node.message?.fragments || []).map((f) => f?.text || "").join("").trim();
+                if (!txt || txt.startsWith("!")) continue;
+                const binKey = Math.floor(at / 2) * 2;
+                const cur = bins.get(binKey) || { count: 0, emoHits: 0 };
+                cur.count++;
+                if (VOD_EMOTIONS.some(([, rx]) => rx.test(txt))) cur.emoHits++;
+                bins.set(binKey, cur);
+              }
+              const sortedBins = [...bins.entries()].sort((a, b) => a[0] - b[0]);
+              const rateThreshold = Math.max(1.2, medianRate * 2);
+              const firstHit = sortedBins.find(([, b]) => b.count / 2 >= rateThreshold || b.emoHits >= 2);
+              if (firstHit) burstStart = firstHit[0];
+            }
+          } catch {
+            // Keep fallback burstStart
+          }
+          const estimatedMoment = Math.max(0, burstStart - DEFAULT_TWITCH_LAG);
+          m.burstStart = burstStart;
+          m.estimatedMoment = estimatedMoment;
+          m.start = Math.max(0, estimatedMoment - 25);
+          m.end = Math.min(lengthSeconds, estimatedMoment + 25);
+          m.twitchUrl = `https://www.twitch.tv/videos/${vodId}?t=${formatTwitchHms(m.start)}`;
+        }),
+      );
+    }
+
     const payload = {
+      version: 2,
       vod: {
         id: String(video.id),
         title: video.title || "Запись стрима",
@@ -1438,7 +1512,7 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, async (req, res) => {
 });
 
 const VOD_ALLOWED_SUFFIXES = ["twitch.tv", "cloudfront.net", "jtvnw.net", "ttvnw.net"];
-const MAX_VOD_SEG_BYTES = 25 * 1024 * 1024;
+const MAX_VOD_SEG_BYTES = 40 * 1024 * 1024;
 
 app.get("/api/twitch/vod/:id/segment", mediaProxyLimiter, async (req, res) => {
   const controller = new AbortController();
@@ -1450,7 +1524,7 @@ app.get("/api/twitch/vod/:id/segment", mediaProxyLimiter, async (req, res) => {
       return res.status(400).json({ error: "Некорректный ID трансляции Twitch" });
     }
     const start = Math.max(0, Math.floor(Number(req.query.start) || 0));
-    const duration = Math.min(65, Math.max(15, Math.floor(Number(req.query.duration) || 55)));
+    const duration = Math.min(95, Math.max(15, Math.floor(Number(req.query.duration) || 85)));
 
     const tokRes = await fetch(TWITCH_GQL_URL, {
       method: "POST",
@@ -1538,7 +1612,7 @@ app.get("/api/twitch/vod/:id/segment", mediaProxyLimiter, async (req, res) => {
     }
 
     if (!chunks.length) {
-      return res.status(413).json({ error: "Фрагмент превышает лимит 25 МБ" });
+      return res.status(413).json({ error: "Фрагмент превышает лимит 40 МБ" });
     }
 
     res.setHeader("Content-Type", "video/mp2t");
