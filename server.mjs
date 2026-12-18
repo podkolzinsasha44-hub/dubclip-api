@@ -9,6 +9,7 @@ import crypto from "node:crypto";
 import dns from "node:dns";
 import https from "node:https";
 import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import {
   createExportStore,
   createRateLimiter,
@@ -85,6 +86,12 @@ app.use(
 );
 
 app.use(express.json({ limit: "1mb" }));
+app.use(
+  "/bot-banners",
+  express.static(path.join(path.dirname(fileURLToPath(import.meta.url)), "bot_banners"), {
+    maxAge: "7d",
+  })
+);
 
 const generalLimiter = createRateLimiter({ windowMs: 60_000, max: 90 });
 const clipsLimiter = createRateLimiter({
@@ -1403,8 +1410,8 @@ function lego(slotIdx, fallbackEmoji = "⚡") {
 }
 
 function botBannerUrl(key) {
-  const base = WEBAPP_URL.replace(/\/$/, "");
-  return `${base}/bot/${key}.jpg`;
+  const base = (PUBLIC_API_URL || WEBAPP_URL).replace(/\/$/, "");
+  return `${base}/bot-banners/${key}.jpg`;
 }
 
 async function sendOrEditPhotoCard(chatId, messageId, hasPhoto, bannerKey, caption, replyMarkup) {
