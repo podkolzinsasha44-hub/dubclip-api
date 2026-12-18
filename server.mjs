@@ -1382,7 +1382,19 @@ function fmtViews(n) {
 
 // ---------------- LegoEmoji_by_fStikBot Custom Emoji Integration + 3D Banners ----------------
 const LEGO_EMOJI_SET_NAME = (process.env.LEGO_EMOJI_SET || "LegoEmoji_by_fStikBot").trim();
-let legoEmojiList = [];
+// Curated real custom_emoji_ids from https://t.me/addemoji/LegoEmoji_by_fStikBot
+const LEGO_CURATED = [
+  { id: "5222156598113219591", alt: "😎" }, // 0: cool / brand
+  { id: "5222162550937895428", alt: "⚡" }, // 1: zap / studio / speed
+  { id: "5222200801916630999", alt: "🥵" }, // 2: fire / hot / top clips
+  { id: "5222248961384919740", alt: "🥳" }, // 3: party / +3 PRO / referral
+  { id: "5222328856366561669", alt: "🤓" }, // 4: smart / FAQ / guide
+  { id: "5222251027264191945", alt: "🤯" }, // 5: mindblown / viral
+  { id: "5222268877148273464", alt: "😍" }, // 6: love / PRO
+  { id: "5222047772231875633", alt: "🧐" }, // 7: monocle / payouts / audit
+  { id: "5222175242566251879", alt: "⚡" }, // 8: zap2
+];
+let legoEmojiList = [...LEGO_CURATED];
 let legoEmojiLoaded = false;
 
 async function loadLegoEmojiPack() {
@@ -1390,11 +1402,14 @@ async function loadLegoEmojiPack() {
   legoEmojiLoaded = true;
   try {
     const res = await tgApi("getStickerSet", { name: LEGO_EMOJI_SET_NAME });
-    if (res?.ok && Array.isArray(res.result?.stickers)) {
-      legoEmojiList = res.result.stickers
+    if (res?.ok && Array.isArray(res.result?.stickers) && res.result.stickers.length > 0) {
+      const fetched = res.result.stickers
         .filter((s) => s?.custom_emoji_id && s?.emoji)
         .map((s) => ({ id: String(s.custom_emoji_id), alt: String(s.emoji) }));
-      console.log(`Loaded ${legoEmojiList.length} custom emojis from ${LEGO_EMOJI_SET_NAME}`);
+      if (fetched.length > 0) {
+        legoEmojiList = [...LEGO_CURATED, ...fetched];
+      }
+      console.log(`Loaded ${fetched.length} custom emojis from ${LEGO_EMOJI_SET_NAME}`);
     }
   } catch (err) {
     console.error("Failed to load LegoEmoji pack:", err?.message || err);
@@ -1403,8 +1418,7 @@ async function loadLegoEmojiPack() {
 
 function lego(slotIdx, fallbackEmoji = "⚡") {
   if (!legoEmojiList.length) return fallbackEmoji;
-  const exact = legoEmojiList.find((item) => item.alt === fallbackEmoji);
-  const picked = exact || legoEmojiList[Math.abs(slotIdx) % legoEmojiList.length];
+  const picked = legoEmojiList[Math.abs(slotIdx) % legoEmojiList.length];
   if (!picked?.id || !picked?.alt) return fallbackEmoji;
   return `<tg-emoji emoji-id="${picked.id}">${picked.alt}</tg-emoji>`;
 }
@@ -1449,27 +1463,26 @@ async function sendOrEditPhotoCard(chatId, messageId, hasPhoto, bannerKey, capti
 
 function buildGuideText() {
   return (
-    `${lego(0, "💰")} <b>БАЗА ВЫПЛАТ ЗА НАРЕЗКИ · 2026</b>\n\n` +
-    `${lego(1, "🌍")} <b>1. Международные биржи (белая оплата за 1K)</b>\n` +
-    `• <a href="https://whop.com/discover/content-rewards/">Whop Content Rewards</a> — <code>75–190 ₽ / 1K</code>\n` +
-    `• <a href="https://vyro.com/">Vyro</a> и <a href="https://whop.com/kliphub/">KlipHub</a> — <code>~95 ₽ / 1K</code>\n\n` +
-    `${lego(2, "🔥")} <b>2. 19 RU-стримеров (конкурсы и оклады)</b>\n` +
-    `• <a href="https://t.me/addlist/NahMlW1_NE42MjIy">Добавить папку 19 каналов в 1 клик</a>\n` +
-    `• Оклады топ-нарезчикам: <code>30 000–95 000 ₽/мес</code>\n\n` +
-    `${lego(3, "🎯")} <b>3. Баннерная реклама и УБТ</b>\n` +
-    `• Выкуп просмотров (CPM): <code>6–15 ₽ / 1K</code>\n` +
-    `• Партнёрки (1win, Vavada, PIN-UP, LGaming): от <code>2 000 ₽</code> за депозит или <code>30–60% RevShare</code>.\n\n` +
-    `Полные ссылки и пошаговый гайд — в закрепе ${REQUIRED_CHANNEL || "@knclips"}.`
+    `${lego(0, "💰")} <b>БАЗА ВЫПЛАТ ЗА НАРЕЗКИ · РФ И СНГ</b>\n\n` +
+    `${lego(1, "🔥")} <b>1. 22 проверенных канала RU-стримеров</b>\n` +
+    `• <a href="https://t.me/addlist/NahMlW1_NE42MjIy">Добавить папку каналов в 1 клик</a>\n` +
+    `• Конкурсы, выплаты за просмотры и оклады <code>30 000-95 000 ₽/мес</code>\n\n` +
+    `${lego(2, "🎯")} <b>2. Баннерная реклама на любых клипах</b>\n` +
+    `• <a href="https://copybanner.com/">CopyBanner</a>: биржа баннеров с оплатой за реальные просмотры (выплаты каждую неделю в USDT)\n` +
+    `• Партнёрки (1win, Vavada, PIN-UP, LGaming): от <code>2 000 ₽</code> за депозит или до <code>60%</code> с оборота\n\n` +
+    `${lego(3, "📢")} <b>3. Свой Telegram-канал</b>\n` +
+    `• Перелив трафика с TikTok и продажа рекламы через <a href="https://telega.in/">Telega.in</a>\n\n` +
+    `Все 22 прямые ссылки на стримеров лежат в закрепе ${REQUIRED_CHANNEL || "@knclips"}.`
   );
 }
 
 function buildFaqText() {
   return (
-    `${lego(4, "❓")} <b>FAQ · CLIPFARM</b>\n\n` +
-    `${lego(0, "⚡")} <b>Где рендерится видео?</b>\nВ браузере (FFmpeg + Whisper RU), без очередей и VPN.\n\n` +
-    `${lego(1, "🧩")} <b>8 залипалок + Вебка</b>\n«Мельницы ×2», «Война блоков», «Плинко ×2», «Лазер-слайсер» и ручное выделение вебки.\n\n` +
-    `${lego(2, "🛡")} <b>Защита от теневого бана</b>\nИИ-фильтр 18+ сканирует 5 кадров + уникализация чистит метаданные.\n\n` +
-    `${lego(3, "🎁")} <b>Как убрать плашку бесплатно?</b>\nПригласи друга (/ref) — получишь <b>+3 PRO-ролика</b>.`
+    `${lego(4, "❓")} <b>ЧАСТЫЕ ВОПРОСЫ</b>\n\n` +
+    `${lego(0, "⚡")} <b>Как быстро собирается ролик?</b>\nОколо 30 секунд прямо с телефона. Без очередей, без VPN и полностью бесплатно.\n\n` +
+    `${lego(1, "🧩")} <b>Зачем нужны залипалки и вебка?</b>\nЗалипалка внизу экрана держит взгляд зрителя, пока идёт момент со стрима. Ролик досматривают до конца, и TikTok сам толкает его в рекомендации.\n\n` +
+    `${lego(2, "🛡")} <b>Как работает защита от теневого бана?</b>\nНаша нейросеть сама проверяет видео на запрещёнку и делает ролик уникальным для алгоритмов TikTok.\n\n` +
+    `${lego(3, "🎁")} <b>Как убрать плашку бесплатно?</b>\nПригласи друга по своей ссылке (/ref) и получи <b>+3 PRO-ролика</b>.`
   );
 }
 
@@ -1539,9 +1552,9 @@ async function sendWelcomeCard(chatId, fromUser, user, messageId = null, hasPhot
   const tier = (user.credits || 0) > 0 ? "PRO" : "Free";
   const caption =
     `${lego(0, "👑")} <b>CLIPFARM · СТУДИЯ 9:16</b>\n\n` +
-    `Привет, <b>${displayName}</b>! Собирай топ-клипы Twitch в готовые TikTok / Shorts за 30 секунд прямо с телефона (0₽, без VPN).\n\n` +
-    `${lego(1, "⚡")} <b>Вебка + Игра</b> и <b>8 залипалок</b> («Мельницы ×2», «Война блоков»)\n` +
-    `${lego(2, "🛡")} <b>ИИ-фильтр 18+</b> + авто-субтитры RU + твой PNG-баннер\n` +
+    `Привет, <b>${displayName}</b>! Выбирай топ-клип с Twitch, а наша нейросеть за 30 секунд соберёт из него готовый TikTok или Shorts (0₽, без VPN).\n\n` +
+    `${lego(1, "⚡")} <b>Залипалки + Вебка</b> (держат внимание зрителя до конца ролика)\n` +
+    `${lego(2, "🛡")} <b>Защита от теневого бана</b> + ИИ-субтитры + твой баннер\n` +
     `${lego(3, "🔑")} <a href="${cabinetUrl}">Личный кабинет в браузере</a> (вход без пароля)\n\n` +
     `Тариф: <b>${tier}</b> · Баланс: <b>${user.credits || 0} PRO</b> · Друзей: <b>${user.referrals || 0}</b>`;
 
@@ -1570,10 +1583,10 @@ async function sendWelcomeCard(chatId, fromUser, user, messageId = null, hasPhot
 async function sendPlansMenu(chatId, messageId = null, hasPhoto = false) {
   const caption =
     `${lego(0, "⭐")} <b>ТАРИФЫ CLIPFARM PRO</b>\n\n` +
-    `<blockquote>Убирают плашку <code>@clipfarm_app_bot</code> и дают приоритетную уникализацию. Оплата в Telegram Stars (⭐).</blockquote>\n\n` +
-    `${lego(1, "🟢")} <b>Старт</b> — 15 PRO-роликов · <code>150 ⭐</code> (10 ⭐/шт)\n` +
-    `${lego(2, "🟡")} <b>Соло</b> — 60 PRO-роликов · <code>350 ⭐</code> (5.8 ⭐/шт)\n` +
-    `${lego(3, "🔴")} <b>Ферма</b> — 200 PRO-роликов · <code>900 ⭐</code> (4.5 ⭐/шт)`;
+    `<blockquote>Убирают плашку студии и дают приоритетную защиту от теневого бана. Оплата в Telegram Stars (⭐).</blockquote>\n\n` +
+    `${lego(1, "🟢")} <b>Старт</b>: 15 PRO-роликов за <code>150 ⭐</code> (10 ⭐/шт)\n` +
+    `${lego(2, "🟡")} <b>Соло</b>: 60 PRO-роликов за <code>350 ⭐</code> (5.8 ⭐/шт)\n` +
+    `${lego(3, "🔴")} <b>Ферма</b>: 200 PRO-роликов за <code>900 ⭐</code> (4.5 ⭐/шт)`;
 
   await sendOrEditPhotoCard(chatId, messageId, hasPhoto, "pro", caption, {
     inline_keyboard: [
@@ -1856,6 +1869,41 @@ async function handleTgUpdate(update) {
     return;
   }
 
+  if (text.startsWith("/post1")) {
+    const post1Caption =
+      `${lego(2)} <b>ГДЕ ПЛАТЯТ ЗА НАРЕЗКИ В 2026: ПРОВЕРЕННАЯ БАЗА РФ И СНГ</b>\n\n` +
+      `Собрали только рабочие русскоязычные варианты. Без зарубежных бирж с проблемами вывода.\n\n` +
+      `${lego(0)} <b>1. 22 проверенных ТГ-канала стримеров</b>\n` +
+      `• <a href="https://t.me/addlist/NahMlW1_NE42MjIy">Добавить папку каналов в 1 клик</a>\n` +
+      `• Mellstroy, Эвелон, Строго, Zloy, Subo, Mokrivskyi, Leva2k, 5opka, Stint, T2X2, By_Owl, Дрейк, Lagoda, Kussia, Мафаня, Rostkfacekid, Meritus, Mellsher, Lida, Зубарев, Братишкин, Дипинс.\n\n` +
+      `${lego(7)} <b>2. Баннерная реклама на любых клипах</b>\n` +
+      `• <a href="https://copybanner.com/">CopyBanner</a>: биржа баннеров с еженедельными выплатами за просмотры в USDT\n` +
+      `• Прямые партнёрки (1win, Vavada, PIN-UP, LGaming): от <code>2 000 ₽</code> за депозит или до <code>60%</code> с оборота\n\n` +
+      `${lego(1)} <b>Собирай по 5-10 роликов в день за 30 секунд</b>\n` +
+      `Наша нейросеть сама ставит вебку, залипалку, субтитры и твой баннер (0₽, без VPN):\n` +
+      `👉 @${BOT_USERNAME}`;
+    return sendOrEditPhotoCard(chatId, null, false, "payouts", post1Caption, {
+      inline_keyboard: [
+        [{ text: "📂 Папка 22 стримеров", url: "https://t.me/addlist/NahMlW1_NE42MjIy" }],
+        [{ text: "⚡ Открыть студию", web_app: { url: WEBAPP_URL } }],
+      ],
+    });
+  }
+  if (text.startsWith("/post2")) {
+    const post2Caption =
+      `${lego(7)} <b>БАННЕРНАЯ РЕКЛАМА НА НАРЕЗКАХ: КУДА ЗАХОДИТЬ</b>\n\n` +
+      `Если у стримера нет конкурса, вешаешь баннер на его клипы и получаешь выплаты за просмотры или переходы:\n\n` +
+      `${lego(1)} <b>1. Биржа баннеров (за просмотры)</b>\n` +
+      `• <a href="https://copybanner.com/">CopyBanner</a> (еженедельные выплаты в USDT)\n\n` +
+      `${lego(2)} <b>2. Прямые партнёрки (Social / Telegram)</b>\n` +
+      `• 1win Partners, VavadaPart, PIN-UP Partners, LGaming\n\n` +
+      `${lego(3)} <b>3. Белая монетизация</b>\n` +
+      `• Перелив в свой ТГ-канал и продажа рекламы через <a href="https://telega.in/">Telega.in</a>\n\n` +
+      `Собрать клип с баннером и защитой от теневого бана за 30 секунд: 👉 @${BOT_USERNAME}`;
+    return sendOrEditPhotoCard(chatId, null, false, "welcome", post2Caption, {
+      inline_keyboard: [[{ text: "⚡ Открыть студию", web_app: { url: WEBAPP_URL } }]],
+    });
+  }
   if (text.startsWith("/pro")) return sendPlansMenu(chatId);
   if (text.startsWith("/top")) {
     return sendOrEditPhotoCard(
