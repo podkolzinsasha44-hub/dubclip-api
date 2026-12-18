@@ -34,12 +34,30 @@ const {
 
 function makeFakeMp4(extraBytes = 1024) {
   const header = Buffer.from([
-    0x00, 0x00, 0x00, 0x18,
-    0x66, 0x74, 0x79, 0x70, // "ftyp"
-    0x69, 0x73, 0x6f, 0x6d, // "isom"
-    0x00, 0x00, 0x02, 0x00,
-    0x69, 0x73, 0x6f, 0x6d,
-    0x6d, 0x70, 0x34, 0x31,
+    0x00,
+    0x00,
+    0x00,
+    0x18,
+    0x66,
+    0x74,
+    0x79,
+    0x70, // "ftyp"
+    0x69,
+    0x73,
+    0x6f,
+    0x6d, // "isom"
+    0x00,
+    0x00,
+    0x02,
+    0x00,
+    0x69,
+    0x73,
+    0x6f,
+    0x6d,
+    0x6d,
+    0x70,
+    0x34,
+    0x31,
   ]);
   return Buffer.concat([header, crypto.randomBytes(extraBytes)]);
 }
@@ -61,15 +79,7 @@ function buildSignedInitData(userObj, botToken, authDateSec = Math.floor(Date.no
 
 let server;
 let baseUrl;
-const testUsersBackupFile = path.join(os.tmpdir(), "clipfarm_users.json");
-let prevUsersRaw = null;
-
 before(async () => {
-  try {
-    prevUsersRaw = await fs.readFile(testUsersBackupFile, "utf8");
-  } catch {
-    prevUsersRaw = null;
-  }
   await saveUsers({});
   await new Promise((resolve) => {
     server = app.listen(0, "127.0.0.1", () => {
@@ -82,11 +92,6 @@ before(async () => {
 
 after(async () => {
   await new Promise((resolve) => server.close(resolve));
-  if (prevUsersRaw !== null) {
-    await fs.writeFile(testUsersBackupFile, prevUsersRaw, "utf8").catch(() => {});
-  } else {
-    await fs.unlink(testUsersBackupFile).catch(() => {});
-  }
 });
 
 describe("Security primitives", () => {
@@ -162,7 +167,10 @@ describe("Auth, Replay Protection & Anti-Abuse", () => {
     assert.equal(verifyTelegramInitData(fresh, token)?.id, 777001);
 
     // Tampered hash
-    assert.equal(verifyTelegramInitData(fresh.replace(/hash=[a-f0-9]+/, "hash=" + "a".repeat(64)), token), null);
+    assert.equal(
+      verifyTelegramInitData(fresh.replace(/hash=[a-f0-9]+/, "hash=" + "a".repeat(64)), token),
+      null,
+    );
 
     // Expired > 24h ago
     const oldSec = Math.floor(Date.now() / 1000) - 90_000;
@@ -179,8 +187,20 @@ describe("Auth, Replay Protection & Anti-Abuse", () => {
   it("Referral anti-abuse prevents self-ref, double-claim, and enforces daily cap", async () => {
     const users = await loadUsers();
     users["1001"] = { plan: "free", credits: 0, referrals: 0, referralTimestamps: [], createdAt: Date.now() };
-    users["1002"] = { plan: "free", credits: 0, referrals: 0, pendingReferrer: "1001", createdAt: Date.now() };
-    users["1003"] = { plan: "free", credits: 0, referrals: 0, pendingReferrer: "1003", createdAt: Date.now() };
+    users["1002"] = {
+      plan: "free",
+      credits: 0,
+      referrals: 0,
+      pendingReferrer: "1001",
+      createdAt: Date.now(),
+    };
+    users["1003"] = {
+      plan: "free",
+      credits: 0,
+      referrals: 0,
+      pendingReferrer: "1003",
+      createdAt: Date.now(),
+    };
     await saveUsers(users);
 
     // Self-referral blocked
@@ -277,7 +297,7 @@ describe("HTTP Endpoints, CORS, Headers, Credits & iOS MP4 Export", () => {
     assert.equal(hfTrav.status, 403);
 
     const ssrfThumb = await fetch(
-      `${baseUrl}/api/twitch/thumb?url=${encodeURIComponent("https://169.254.169.254/latest/meta-data")}`
+      `${baseUrl}/api/twitch/thumb?url=${encodeURIComponent("https://169.254.169.254/latest/meta-data")}`,
     );
     assert.equal(ssrfThumb.status, 403);
   });
@@ -289,8 +309,12 @@ describe("HTTP Endpoints, CORS, Headers, Credits & iOS MP4 Export", () => {
     const tok = createAuthToken(3001);
 
     const [r1, r2] = await Promise.all([
-      fetch(`${baseUrl}/api/credits/consume`, { method: "POST", headers: { "X-ClipFarm-Token": tok } }).then((r) => r.json()),
-      fetch(`${baseUrl}/api/credits/consume`, { method: "POST", headers: { "X-ClipFarm-Token": tok } }).then((r) => r.json()),
+      fetch(`${baseUrl}/api/credits/consume`, { method: "POST", headers: { "X-ClipFarm-Token": tok } }).then(
+        (r) => r.json(),
+      ),
+      fetch(`${baseUrl}/api/credits/consume`, { method: "POST", headers: { "X-ClipFarm-Token": tok } }).then(
+        (r) => r.json(),
+      ),
     ]);
     const consumedCount = Number(Boolean(r1.consumed)) + Number(Boolean(r2.consumed));
     assert.equal(consumedCount, 1);
@@ -375,7 +399,10 @@ describe("HTTP Endpoints, CORS, Headers, Credits & iOS MP4 Export", () => {
       headers: { Range: "bytes=-32" },
     });
     assert.equal(suffixRes.status, 206);
-    assert.equal(suffixRes.headers.get("content-range"), `bytes ${mp4.length - 32}-${mp4.length - 1}/${mp4.length}`);
+    assert.equal(
+      suffixRes.headers.get("content-range"),
+      `bytes ${mp4.length - 32}-${mp4.length - 1}/${mp4.length}`,
+    );
     const tailBuf = Buffer.from(await suffixRes.arrayBuffer());
     assert.equal(tailBuf.length, 32);
     assert.equal(tailBuf.equals(mp4.subarray(mp4.length - 32)), true);
@@ -434,6 +461,93 @@ describe("HTTP Endpoints, CORS, Headers, Credits & iOS MP4 Export", () => {
     const st = await stRes.json();
     assert.equal(st.ok, true);
     assert.equal(st.configured, false);
-    assert.equal(st.mode, "inbox");
+    assert.equal(st.mode, "disabled");
+  });
+});
+describe("Release 4.6", () => {
+  it("Free caps concurrent renders at 3 and preserves paid balance", async () => {
+    await saveUsers({ 6001: { credits: 1 } });
+    const submit = (id, mode = "free") =>
+      fetch(baseUrl + "/api/exports/complete", {
+        method: "POST",
+        headers: {
+          "X-ClipFarm-Token": createAuthToken(6001),
+          "Content-Type": "application/json",
+          "X-Idempotency-Key": id,
+        },
+        body: JSON.stringify({ mode }),
+      }).then((r) => r.json());
+    const batch = await Promise.all([1, 2, 3, 4].map((n) => submit("job" + n)));
+    assert.equal(batch.filter((x) => x.consumed).length, 3);
+    assert.equal((await loadUsers())["6001"].credits, 1);
+    assert.equal((await submit("paid", "pro")).credits, 0);
+    assert.equal((await submit("paid", "pro")).consumed, true);
+    assert.equal((await submit("paid", "free")).ok, false);
+    const { sql } = await import("./store.mjs");
+    assert.equal((await sql("SELECT * FROM cf_ledger WHERE uid='6001' AND delta=-1")).rows.length, 1);
+  });
+  it("failed writes roll back profile and ledger together", async () => {
+    const { sql, userStateQueue } = await import("./store.mjs");
+    await assert.rejects(
+      userStateQueue(async () => {
+        await saveUsers({ 6002: { credits: 8 } });
+        throw Error("rollback");
+      }),
+      /rollback/,
+    );
+    assert.equal((await loadUsers())["6002"], undefined);
+    assert.equal((await sql("SELECT * FROM cf_ledger WHERE uid='6002'")).rows.length, 0);
+  });
+  it("registers support and disables posting", async () => {
+    await handleTgUpdate({ message: { chat: { id: 6003 }, from: { id: 6003 }, text: "/paysupport" } });
+    const { sql } = await import("./store.mjs");
+    assert.equal((await sql("SELECT * FROM cf_support WHERE uid='6003'")).rows.length, 1);
+    assert.equal((await fetch(baseUrl + "/api/tiktok/publish", { method: "POST" })).status, 410);
+    assert.equal((await fetch(baseUrl + "/api/tiktok/oauth/start")).status, 410);
+  });
+  it("reserve idempotency, release, TTL expiry, and 24h edit window", async () => {
+    await saveUsers({ 6004: { credits: 2 } });
+    const headers = (id) => ({
+      "X-ClipFarm-Token": createAuthToken(6004),
+      "Content-Type": "application/json",
+      "X-Idempotency-Key": id,
+    });
+    const post = (url, id, body) =>
+      fetch(baseUrl + url, { method: "POST", headers: headers(id), body: JSON.stringify(body || {}) });
+
+    const r1 = await (await post("/api/exports/reserve", "p1", { mode: "pro" })).json();
+    const r2 = await (await post("/api/exports/reserve", "p1", { mode: "pro" })).json();
+    assert.equal(r1.reserved, true);
+    assert.equal(r2.reserved, true);
+    assert.equal(r2.credits, 1);
+
+    const c1 = await (await post("/api/exports/complete", "p1", { mode: "pro" })).json();
+    assert.equal(c1.consumed, true);
+    assert.equal(c1.credits, 1);
+
+    const relRes = await (await post("/api/exports/reserve", "p2", { mode: "pro" })).json();
+    assert.equal(relRes.credits, 0);
+    const rel = await (await post("/api/exports/release", "p2")).json();
+    assert.equal(rel.released, true);
+    assert.equal(rel.credits, 1);
+
+    const { sql } = await import("./store.mjs");
+    await sql(
+      "INSERT INTO cf_jobs(uid,project,mode,day,status,expires_at) VALUES ('6004','p3','pro','2026-12-18','reserved',now() - interval '1 minute')",
+    );
+    await saveUsers({ 6004: { credits: 0 } });
+    const afterTtl = await (await post("/api/exports/reserve", "p4", { mode: "free" })).json();
+    assert.equal(afterTtl.reserved, true);
+    assert.equal(afterTtl.credits, 1);
+    assert.equal(afterTtl.freeUsed, 1);
+
+    const editOk = await post("/api/exports/complete", "p1", { mode: "pro" });
+    assert.equal(editOk.status, 200);
+    await sql("UPDATE cf_jobs SET created = now() - interval '25 hours' WHERE uid='6004' AND project='p1'");
+    const editExpired = await post("/api/exports/complete", "p1", { mode: "pro" });
+    assert.equal(editExpired.status, 409);
+
+    const badClip = await fetch(baseUrl + "/api/twitch/clip/bad!slug");
+    assert.equal(badClip.status, 400);
   });
 });

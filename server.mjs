@@ -37,8 +37,11 @@ const execFileAsync = promisify(execFile);
 const app = express();
 const PORT = Number(process.env.PORT || 3001);
 const PUBLIC_API_URL = (process.env.PUBLIC_API_URL || "https://dubclip-api.onrender.com").replace(/\/$/, "");
-const EXPORT_SIGNING_SECRET =
-  (process.env.EXPORT_SECRET || process.env.BOT_TOKEN || crypto.randomBytes(24).toString("hex")).trim();
+const EXPORT_SIGNING_SECRET = (
+  process.env.EXPORT_SECRET ||
+  process.env.BOT_TOKEN ||
+  crypto.randomBytes(24).toString("hex")
+).trim();
 
 app.disable("x-powered-by");
 app.set("trust proxy", 1);
@@ -82,7 +85,7 @@ app.use(
     ],
     exposedHeaders: ["X-RateLimit-Remaining", "Retry-After"],
     maxAge: 86400,
-  })
+  }),
 );
 
 app.use(express.json({ limit: "1mb" }));
@@ -90,7 +93,7 @@ app.use(
   "/bot-banners",
   express.static(path.join(path.dirname(fileURLToPath(import.meta.url)), "bot_banners"), {
     maxAge: "7d",
-  })
+  }),
 );
 
 const generalLimiter = createRateLimiter({ windowMs: 60_000, max: 90 });
@@ -125,13 +128,8 @@ const tgSetupLimiter = createRateLimiter({
   max: 5,
   message: "Слишком много попыток настройки webhook.",
 });
-const oauthLimiter = createRateLimiter({
-  windowMs: 10 * 60_000,
-  max: 15,
-  message: "Слишком много OAuth-запросов. Подождите 10 минут.",
-});
 const tgUserThrottle = createUserThrottle({ windowMs: 30_000, max: 14 });
-const userStateQueue = createSerializedQueue();
+import { loadUsers, saveUsers, userStateQueue, sql, usage, moscowDay, releaseExpiredReservations } from "./store.mjs";
 const clipsCache = createTtlCache({ ttlMs: 120_000, maxEntries: 200 });
 
 function isTrustedBrowserRequest(req) {
@@ -246,11 +244,9 @@ async function synthesizeGeminiTts(ai, text, voiceKey = "male") {
 async function synthesizeNodeEdgeTts(text, voiceKey = "male") {
   const voiceName = EDGE_VOICES[voiceKey] || EDGE_VOICES.male;
   const tts = new MsEdgeTTS();
-  await tts.setMetadata(
-    voiceName,
-    OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3,
-    { wordBoundaryEnabled: false }
-  );
+  await tts.setMetadata(voiceName, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3, {
+    wordBoundaryEnabled: false,
+  });
 
   const { audioStream } = tts.toStream(text);
   const chunks = [];
@@ -281,13 +277,13 @@ async function synthesizePythonEdgeTts(text, voiceKey = "male") {
   const voiceName = EDGE_VOICES[voiceKey] || EDGE_VOICES.male;
   const tmpFile = path.join(
     os.tmpdir(),
-    `dubclip_edge_${Date.now()}_${Math.random().toString(36).slice(2)}.mp3`
+    `dubclip_edge_${Date.now()}_${Math.random().toString(36).slice(2)}.mp3`,
   );
   try {
     await execFileAsync(
       "python",
       ["-m", "edge_tts", "--voice", voiceName, "--text", text, "--write-media", tmpFile],
-      { timeout: 25000 }
+      { timeout: 25000 },
     );
     const audioBuffer = await fs.readFile(tmpFile);
     if (!audioBuffer || audioBuffer.length === 0) {
@@ -315,7 +311,7 @@ async function synthesizeEdgeWithFallback(text, voiceKey = "male", geminiApiKey 
         return await synthesizeGeminiTts(ai, text, voiceKey);
       }
       throw new Error(
-        `Microsoft Edge-TTS заблокирован с текущего IP (${nodeErr?.message || pyErr?.message || "close 1006"}). Включите VPN локально или задеплойте сервер на Render / HF Spaces.`
+        `Microsoft Edge-TTS заблокирован с текущего IP (${nodeErr?.message || pyErr?.message || "close 1006"}). Включите VPN локально или задеплойте сервер на Render / HF Spaces.`,
       );
     }
   }
@@ -333,7 +329,10 @@ function clampBox(rawBox) {
 }
 
 function buildEvenSubtitles(script, durationSec) {
-  const words = String(script || "").trim().split(/\s+/).filter(Boolean);
+  const words = String(script || "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
   if (words.length === 0) return [];
   const totalSec = Math.max(Number(durationSec) || 10, 2);
   const cues = [];
@@ -352,7 +351,10 @@ function buildEvenSubtitles(script, durationSec) {
   return cues;
 }
 
-async function processWithGroq(groqKey, { audioBase64, audioMime, framesBase64, detectSubtitles, durationSec }) {
+async function processWithGroq(
+  groqKey,
+  { audioBase64, audioMime, framesBase64, detectSubtitles, durationSec },
+) {
   const audioBuffer = Buffer.from(audioBase64, "base64");
   const ext = audioMime.includes("wav") ? "wav" : "mp3";
   const form = new FormData();
@@ -387,7 +389,10 @@ async function processWithGroq(groqKey, { audioBase64, audioMime, framesBase64, 
   const totalSec = Math.max(2, Math.round(Number(durationSec) || 20));
   const targetWords = Math.max(8, Math.round(totalSec * 2.2));
   const compactSegments = segments
-    .map((s) => `[${Number(s.start || 0).toFixed(1)}-${Number(s.end || 0).toFixed(1)}] ${String(s.text || "").trim()}`)
+    .map(
+      (s) =>
+        `[${Number(s.start || 0).toFixed(1)}-${Number(s.end || 0).toFixed(1)}] ${String(s.text || "").trim()}`,
+    )
     .join("\n");
 
   const llmRes = await fetch("https://api.groq.com/openai/v1/chat/completions", {
@@ -498,7 +503,10 @@ ${compactSegments || originalTranscript}
   };
 }
 
-async function processWithGemini(geminiKey, { audioBase64, audioMime, framesBase64, detectSubtitles, durationSec }) {
+async function processWithGemini(
+  geminiKey,
+  { audioBase64, audioMime, framesBase64, detectSubtitles, durationSec },
+) {
   const ai = new GoogleGenAI({ apiKey: geminiKey });
   const parts = [{ inlineData: { mimeType: audioMime, data: audioBase64 } }];
 
@@ -614,8 +622,7 @@ app.post("/api/tts", legacyAiLimiter, requireLegacyAiAccess, async (req, res) =>
 app.post("/api/tts-test", legacyAiLimiter, requireLegacyAiAccess, async (req, res) => {
   try {
     const text =
-      String(req.body?.text || "").trim() ||
-      "Привет! Это тест русской озвучки для вертикальных роликов.";
+      String(req.body?.text || "").trim() || "Привет! Это тест русской озвучки для вертикальных роликов.";
     const voice = req.body?.voice === "female" ? "female" : "male";
     const geminiKey = process.env.GEMINI_API_KEY?.trim() || "";
 
@@ -635,66 +642,175 @@ app.post("/api/tts-test", legacyAiLimiter, requireLegacyAiAccess, async (req, re
   }
 });
 
-app.post("/api/process", legacyAiLimiter, requireLegacyAiAccess, express.json({ limit: "15mb" }), async (req, res) => {
-  try {
-    const groqKey = process.env.GROQ_API_KEY?.trim() || "";
-    const geminiKey = process.env.GEMINI_API_KEY?.trim() || "";
+app.post(
+  "/api/process",
+  legacyAiLimiter,
+  requireLegacyAiAccess,
+  express.json({ limit: "15mb" }),
+  async (req, res) => {
+    try {
+      const groqKey = process.env.GROQ_API_KEY?.trim() || "";
+      const geminiKey = process.env.GEMINI_API_KEY?.trim() || "";
 
-    if (!groqKey && !geminiKey) {
-      return res.status(400).json({
-        error:
-          "GROQ_API_KEY не задан в dubclip/api/.env. Получите бесплатный ключ на console.groq.com/keys и вставьте в .env.",
-      });
-    }
+      if (!groqKey && !geminiKey) {
+        return res.status(400).json({
+          error:
+            "GROQ_API_KEY не задан в dubclip/api/.env. Получите бесплатный ключ на console.groq.com/keys и вставьте в .env.",
+        });
+      }
 
-    const {
-      audioBase64,
-      audioMime = "audio/mp3",
-      framesBase64 = [],
-      voice = "male",
-      ttsEngine = "edge",
-      detectSubtitles = true,
-      durationSec = 30,
-    } = req.body || {};
+      const {
+        audioBase64,
+        audioMime = "audio/mp3",
+        framesBase64 = [],
+        voice = "male",
+        ttsEngine = "edge",
+        detectSubtitles = true,
+        durationSec = 30,
+      } = req.body || {};
 
-    if (!audioBase64 || typeof audioBase64 !== "string") {
-      return res.status(400).json({ error: "Отсутствует аудиодорожка (audioBase64)" });
-    }
+      if (!audioBase64 || typeof audioBase64 !== "string") {
+        return res.status(400).json({ error: "Отсутствует аудиодорожка (audioBase64)" });
+      }
 
-    const aiResult = groqKey
-      ? await processWithGroq(groqKey, { audioBase64, audioMime, framesBase64, detectSubtitles, durationSec })
-      : await processWithGemini(geminiKey, { audioBase64, audioMime, framesBase64, detectSubtitles, durationSec });
+      const aiResult = groqKey
+        ? await processWithGroq(groqKey, {
+            audioBase64,
+            audioMime,
+            framesBase64,
+            detectSubtitles,
+            durationSec,
+          })
+        : await processWithGemini(geminiKey, {
+            audioBase64,
+            audioMime,
+            framesBase64,
+            detectSubtitles,
+            durationSec,
+          });
 
-    if (!aiResult.fullRussianScript) {
-      return res.json({
+      if (!aiResult.fullRussianScript) {
+        return res.json({
+          ...aiResult,
+          audioBase64: "",
+          audioMime: "audio/mp3",
+        });
+      }
+
+      const ttsResult =
+        ttsEngine === "gemini" && geminiKey
+          ? await synthesizeGeminiTts(
+              new GoogleGenAI({ apiKey: geminiKey }),
+              aiResult.fullRussianScript,
+              voice,
+            )
+          : await synthesizeEdgeWithFallback(aiResult.fullRussianScript, voice, geminiKey);
+
+      res.json({
         ...aiResult,
-        audioBase64: "",
-        audioMime: "audio/mp3",
+        audioBase64: ttsResult.audioBuffer.toString("base64"),
+        audioMime: ttsResult.audioMime,
+        ttsEngine: ttsResult.engineUsed,
+      });
+    } catch (err) {
+      console.error("Process error:", err);
+      res.status(500).json({
+        error: `Ошибка обработки: ${err?.message || String(err)}`,
       });
     }
-
-    const ttsResult =
-      ttsEngine === "gemini" && geminiKey
-        ? await synthesizeGeminiTts(new GoogleGenAI({ apiKey: geminiKey }), aiResult.fullRussianScript, voice)
-        : await synthesizeEdgeWithFallback(aiResult.fullRussianScript, voice, geminiKey);
-
-    res.json({
-      ...aiResult,
-      audioBase64: ttsResult.audioBuffer.toString("base64"),
-      audioMime: ttsResult.audioMime,
-      ttsEngine: ttsResult.engineUsed,
-    });
-  } catch (err) {
-    console.error("Process error:", err);
-    res.status(500).json({
-      error: `Ошибка обработки: ${err?.message || String(err)}`,
-    });
-  }
-});
+  },
+);
 
 const TWITCH_GQL_URL = "https://gql.twitch.tv/gql";
 const TWITCH_CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko";
+const TWITCH_HELIX_CLIENT_ID = process.env.TWITCH_HELIX_CLIENT_ID || "";
+const TWITCH_HELIX_CLIENT_SECRET = process.env.TWITCH_HELIX_CLIENT_SECRET || "";
 const TWITCH_PERIODS = new Set(["LAST_DAY", "LAST_WEEK", "LAST_MONTH", "ALL_TIME", "MIX"]);
+
+let helixTokenCache = { token: "", expiresAt: 0 };
+
+async function getHelixAppToken() {
+  if (!TWITCH_HELIX_CLIENT_ID || !TWITCH_HELIX_CLIENT_SECRET) return null;
+  if (helixTokenCache.token && Date.now() < helixTokenCache.expiresAt) return helixTokenCache.token;
+  const body = new URLSearchParams({
+    client_id: TWITCH_HELIX_CLIENT_ID,
+    client_secret: TWITCH_HELIX_CLIENT_SECRET,
+    grant_type: "client_credentials",
+  });
+  const res = await fetch("https://id.twitch.tv/oauth2/token", {
+    method: "POST",
+    signal: AbortSignal.timeout(10_000),
+    body,
+  });
+  if (!res.ok) throw new Error(`Twitch OAuth ${res.status}`);
+  const data = await res.json();
+  if (!data?.access_token) throw new Error("Twitch OAuth empty token");
+  helixTokenCache = {
+    token: data.access_token,
+    expiresAt: Date.now() + Math.max(60, Number(data.expires_in || 3600) - 60) * 1000,
+  };
+  return helixTokenCache.token;
+}
+
+async function helixGet(path) {
+  const token = await getHelixAppToken();
+  if (!token) return null;
+  const res = await fetch(`https://api.twitch.tv/helix/${path}`, {
+    signal: AbortSignal.timeout(12_000),
+    headers: {
+      "Client-Id": TWITCH_HELIX_CLIENT_ID,
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  if (!res.ok) throw new Error(`Twitch Helix ${res.status}`);
+  return res.json();
+}
+
+function periodStartIso(period) {
+  const days = period === "LAST_DAY" ? 1 : period === "LAST_WEEK" ? 7 : period === "LAST_MONTH" ? 30 : 0;
+  return days ? new Date(Date.now() - days * 86_400_000).toISOString() : "";
+}
+
+function mapHelixClip(c) {
+  const title = c.title || "Без названия";
+  return {
+    slug: c.id,
+    title,
+    viewCount: Number(c.view_count) || 0,
+    durationSeconds: Number(c.duration) || 0,
+    createdAt: c.created_at || "",
+    thumbnailURL: c.thumbnail_url || "",
+    url: c.url || `https://clips.twitch.tv/${c.id}`,
+    game: "",
+    vodOffset: c.vod_offset ?? null,
+    videoId: c.video_id || "",
+    nsfwHint: computeNsfwHint(title, ""),
+  };
+}
+
+async function fetchTwitchClipsHelix(login, period, limit) {
+  const uData = await helixGet(`users?login=${encodeURIComponent(login)}`);
+  if (!uData) return null;
+  const user = uData.data?.[0];
+  if (!user) return { notFound: true };
+  const qs = new URLSearchParams({
+    broadcaster_id: user.id,
+    first: String(Math.min(100, Math.max(1, limit))),
+  });
+  const startedAt = periodStartIso(period);
+  if (startedAt) {
+    qs.set("started_at", startedAt);
+    qs.set("ended_at", new Date().toISOString());
+  }
+  const cData = await helixGet(`clips?${qs.toString()}`);
+  const clips = (cData?.data || []).map(mapHelixClip);
+  return {
+    displayName: user.display_name || login,
+    avatarUrl: user.profile_image_url || "",
+    clips,
+    source: "helix",
+  };
+}
 
 const NSFW_TITLE_RE =
   /(сиськ|титьк|грудь|жоп|поп[ауы]|секс|порно|эротик|обнаж|голая|голый|стриптиз|клуб|18\+|nsfw|boob|tits|ass\b|porn|nude|naked|strip|hentai|onlyfans|онлифанс|казино|слоты|казик|рулетк|мелстрой|банворд|banword|тварь|пизд|хуй|бляд|ебл|сук[аи])/i;
@@ -726,6 +842,15 @@ const STREAMER_ALIASES = {
 };
 
 async function fetchTwitchClips(login, period, limit) {
+  if (TWITCH_HELIX_CLIENT_ID && TWITCH_HELIX_CLIENT_SECRET) {
+    try {
+      const helix = await fetchTwitchClipsHelix(login, period, limit);
+      if (helix?.notFound) return null;
+      if (helix) return helix;
+    } catch {
+      // Fallback to GQL if Helix is temporarily unavailable
+    }
+  }
   const gqlRes = await fetch(TWITCH_GQL_URL, {
     method: "POST",
     signal: AbortSignal.timeout(15_000),
@@ -791,12 +916,102 @@ async function fetchTwitchClips(login, period, limit) {
     displayName: user.displayName || login,
     avatarUrl: user.profileImageURL || "",
     clips,
+    source: "gql",
   };
 }
 
+app.get("/api/twitch/clip/:slug", clipsLimiter, async (req, res) => {
+  try {
+    const slug = String(req.params.slug || "").trim();
+    if (!/^[A-Za-z0-9_-]{4,120}$/.test(slug)) {
+      return res.status(400).json({ error: "Некорректный идентификатор клипа" });
+    }
+    const cacheKey = `clip:${slug}`;
+    const cached = clipsCache.get(cacheKey);
+    if (cached) {
+      res.setHeader("X-Cache", "HIT");
+      return res.json(cached);
+    }
+
+    let clip = null;
+    let source = "gql";
+    if (TWITCH_HELIX_CLIENT_ID && TWITCH_HELIX_CLIENT_SECRET) {
+      try {
+        const h = await helixGet(`clips?id=${encodeURIComponent(slug)}`);
+        if (h?.data?.[0]) {
+          clip = mapHelixClip(h.data[0]);
+          source = "helix";
+        }
+      } catch {
+        // Fallback to GQL
+      }
+    }
+
+    if (!clip) {
+      const gqlRes = await fetch(TWITCH_GQL_URL, {
+        method: "POST",
+        signal: AbortSignal.timeout(12_000),
+        headers: {
+          "Client-ID": TWITCH_CLIENT_ID,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          query: `query($slug:ID!){
+            clip(slug:$slug){
+              slug
+              title
+              viewCount
+              durationSeconds
+              createdAt
+              thumbnailURL
+              url
+              videoOffsetSeconds
+              video{ id }
+              game{ name }
+            }
+          }`,
+          variables: { slug },
+        }),
+      });
+      if (!gqlRes.ok) throw new Error(`Twitch GQL вернул ${gqlRes.status}`);
+      const json = await gqlRes.json();
+      const c = json?.data?.clip;
+      if (c) {
+        const title = c.title || "Без названия";
+        const game = c.game?.name || "";
+        clip = {
+          slug: c.slug,
+          title,
+          viewCount: Number(c.viewCount) || 0,
+          durationSeconds: Number(c.durationSeconds) || 0,
+          createdAt: c.createdAt || "",
+          thumbnailURL: c.thumbnailURL || "",
+          url: c.url || `https://clips.twitch.tv/${c.slug}`,
+          game,
+          vodOffset: c.videoOffsetSeconds ?? null,
+          videoId: c.video?.id || "",
+          nsfwHint: computeNsfwHint(title, game),
+        };
+      }
+    }
+
+    if (!clip) {
+      return res.status(404).json({ error: "Клип удалён или недоступен на Twitch" });
+    }
+    const payload = { ok: true, source, clip };
+    clipsCache.set(cacheKey, payload);
+    return res.json(payload);
+  } catch (err) {
+    return res.status(500).json({ error: `Ошибка Twitch: ${err?.message || String(err)}` });
+  }
+});
+
 app.get("/api/twitch/clips", clipsLimiter, async (req, res) => {
   try {
-    const rawLogin = String(req.query.login || "").trim().toLowerCase().replace(/^@/, "");
+    const rawLogin = String(req.query.login || "")
+      .trim()
+      .toLowerCase()
+      .replace(/^@/, "");
     const login = STREAMER_ALIASES[rawLogin] || rawLogin;
     if (!/^[a-z0-9_]{2,30}$/.test(login)) {
       return res.status(400).json({ error: "Некорректный Twitch-ник (только латиница, цифры и _)" });
@@ -1058,10 +1273,7 @@ app.get("/api/twitch/video", mediaProxyLimiter, async (req, res) => {
   }
 });
 
-const HF_ALLOWED_PREFIXES = [
-  "onnx-community/whisper-base/",
-  "onnx-community/whisper-tiny/",
-];
+const HF_ALLOWED_PREFIXES = ["onnx-community/whisper-base/", "onnx-community/whisper-tiny/"];
 
 app.get(/^\/api\/hf\/(.+)$/, mediaProxyLimiter, async (req, res) => {
   const controller = new AbortController();
@@ -1113,64 +1325,50 @@ const BOT_TOKEN = (process.env.BOT_TOKEN || "").trim();
 const WEBAPP_URL = (process.env.WEBAPP_URL || "https://kngeeks.gitverse.site/").trim();
 const REQUIRED_CHANNEL = (process.env.REQUIRED_CHANNEL || "").trim();
 const BOT_USERNAME = (process.env.BOT_USERNAME || "clipfarm_app_bot").trim();
-const USERS_FILE = path.join(os.tmpdir(), "clipfarm_users.json");
 
 const PLANS = {
-  start: { title: "ClipFarm PRO · Старт (15 роликов)", description: "15 роликов 9:16 без водяного знака", stars: 150, credits: 15 },
-  solo: { title: "ClipFarm PRO · Соло (60 роликов)", description: "60 роликов без водяного знака + уникализация", stars: 350, credits: 60 },
-  farm: { title: "ClipFarm PRO · Ферма (200 роликов)", description: "200 роликов без водяного знака для контент-ферм", stars: 900, credits: 200 },
+  start: {
+    title: "ClipFarm PRO · Старт (15 роликов)",
+    description: "15 роликов 9:16 без водяного знака",
+    stars: 150,
+    credits: 15,
+  },
+  solo: {
+    title: "ClipFarm PRO · Соло (60 роликов)",
+    description: "60 роликов без водяного знака",
+    stars: 350,
+    credits: 60,
+  },
+  farm: {
+    title: "ClipFarm PRO · Ферма (200 роликов)",
+    description: "200 роликов без водяного знака для контент-ферм",
+    stars: 900,
+    credits: 200,
+  },
 };
 
-let usersCache = null;
-const processedPaymentIds = new Set();
-const recentCreditKeys = new Map(); // idempotencyKey -> { ts, payload }
 const MAX_REFERRALS_PER_DAY = 10;
 const MAX_REFERRALS_TOTAL = 100;
 const INIT_DATA_MAX_AGE_SEC = 86_400; // 24h replay protection
 
-async function loadUsers() {
-  if (usersCache) return usersCache;
-  try {
-    const raw = await fs.readFile(USERS_FILE, "utf8");
-    usersCache = JSON.parse(raw);
-    for (const u of Object.values(usersCache)) {
-      if (Array.isArray(u?.paymentIds)) {
-        for (const pid of u.paymentIds) processedPaymentIds.add(pid);
-      }
-    }
-  } catch {
-    usersCache = {};
-  }
-  return usersCache;
-}
-
-async function saveUsers(users) {
-  usersCache = users;
-  const tmpFile = `${USERS_FILE}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString("hex")}.tmp`;
-  try {
-    await fs.writeFile(tmpFile, JSON.stringify(users), "utf8");
-    await fs.rename(tmpFile, USERS_FILE);
-  } catch {
-    await fs.unlink(tmpFile).catch(() => {});
-  }
-}
-
 async function getOrCreateUser(tgId) {
-  const id = String(tgId);
-  const users = await loadUsers();
-  if (!users[id]) {
-    users[id] = {
-      plan: "free",
-      credits: 0,
-      referrals: 0,
-      referralTimestamps: [],
-      paymentIds: [],
-      tiktokAccounts: [],
-      createdAt: Date.now(),
-    };
-    await saveUsers(users);
-  }
-  return { users, user: users[id], id };
+  return userStateQueue(async () => {
+    const id = String(tgId);
+    const users = await loadUsers(id);
+    if (!users[id]) {
+      users[id] = {
+        plan: "free",
+        credits: 0,
+        referrals: 0,
+        referralTimestamps: [],
+        paymentIds: [],
+        tiktokAccounts: [],
+        createdAt: Date.now(),
+      };
+      await saveUsers(users);
+    }
+    return { users, user: users[id], id };
+  });
 }
 
 /**
@@ -1179,13 +1377,14 @@ async function getOrCreateUser(tgId) {
  */
 async function tryAwardReferral(inviteeId) {
   return userStateQueue(async () => {
-    const users = await loadUsers();
+    const users = await loadUsers(inviteeId);
     const id = String(inviteeId);
     const invitee = users[id];
     if (!invitee || invitee.referralRewarded || !invitee.pendingReferrer) {
       return { awarded: false };
     }
     const refId = String(invitee.pendingReferrer);
+    if (refId !== id) Object.assign(users, await loadUsers(refId));
     if (!refId || refId === id || !users[refId]) {
       invitee.pendingReferrer = null;
       await saveUsers(users);
@@ -1196,7 +1395,7 @@ async function tryAwardReferral(inviteeId) {
     const now = Date.now();
     const dayAgo = now - 86_400_000;
     const recentTs = (Array.isArray(referrer.referralTimestamps) ? referrer.referralTimestamps : []).filter(
-      (t) => Number.isFinite(t) && t > dayAgo
+      (t) => Number.isFinite(t) && t > dayAgo,
     );
 
     if (recentTs.length >= MAX_REFERRALS_PER_DAY || (referrer.referrals || 0) >= MAX_REFERRALS_TOTAL) {
@@ -1215,7 +1414,7 @@ async function tryAwardReferral(inviteeId) {
     invitee.referredBy = refId;
     invitee.pendingReferrer = null;
     invitee.referralRewarded = true;
-    await saveUsers(users);
+    await saveUsers(users, "referral");
 
     return { awarded: true, refId, referrerCredits: referrer.credits };
   });
@@ -1264,13 +1463,15 @@ function tgSendVideoMultipart(chatId, videoBuffer, filename, caption = "") {
     parts.push(
       Buffer.from(
         `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`,
-        "utf8"
-      )
+        "utf8",
+      ),
     );
   };
 
   pushField("chat_id", String(chatId));
   pushField("supports_streaming", "true");
+  pushField("width", "720");
+  pushField("height", "1280");
   if (caption) {
     pushField("caption", String(caption).slice(0, 1020));
   }
@@ -1278,8 +1479,8 @@ function tgSendVideoMultipart(chatId, videoBuffer, filename, caption = "") {
   parts.push(
     Buffer.from(
       `--${boundary}\r\nContent-Disposition: form-data; name="video"; filename="${safeName}"\r\nContent-Type: video/mp4\r\n\r\n`,
-      "utf8"
-    )
+      "utf8",
+    ),
   );
   parts.push(videoBuffer);
   parts.push(Buffer.from(`\r\n--${boundary}--\r\n`, "utf8"));
@@ -1312,7 +1513,7 @@ function tgSendVideoMultipart(chatId, videoBuffer, filename, caption = "") {
             resolve({ ok: false, description: raw || `HTTP ${res.statusCode}` });
           }
         });
-      }
+      },
     );
     req.on("timeout", () => req.destroy(new Error("Telegram sendVideo timeout (45s)")));
     req.on("error", reject);
@@ -1322,6 +1523,7 @@ function tgSendVideoMultipart(chatId, videoBuffer, filename, caption = "") {
 }
 
 function tgApi(method, payload = {}) {
+  if (process.env.NODE_ENV === "test") return Promise.resolve({ ok: true });
   if (!BOT_TOKEN) return Promise.resolve({ ok: false, description: "BOT_TOKEN not configured" });
   const body = JSON.stringify(payload);
   return new Promise((resolve, reject) => {
@@ -1350,7 +1552,7 @@ function tgApi(method, payload = {}) {
             resolve({ ok: false, description: raw || `HTTP ${res.statusCode}` });
           }
         });
-      }
+      },
     );
     req.on("timeout", () => {
       req.destroy(new Error("Telegram API timeout (15s)"));
@@ -1479,9 +1681,9 @@ function buildGuideText() {
 function buildFaqText() {
   return (
     `${lego(4, "❓")} <b>ЧАСТЫЕ ВОПРОСЫ</b>\n\n` +
-    `${lego(0, "⚡")} <b>Как быстро собирается ролик?</b>\nОколо 30 секунд прямо с телефона. Без очередей, без VPN и полностью бесплатно.\n\n` +
+    `${lego(0, "⚡")} <b>Как быстро собирается ролик?</b>\nЗависит от длины клипа и устройства. При первом запуске загрузятся модели.\n\n` +
     `${lego(1, "🧩")} <b>Зачем нужны залипалки и вебка?</b>\nЗалипалка внизу экрана держит взгляд зрителя, пока идёт момент со стрима. Ролик досматривают до конца, и TikTok сам толкает его в рекомендации.\n\n` +
-    `${lego(2, "🛡")} <b>Как работает защита от теневого бана?</b>\nНаша нейросеть сама проверяет видео на запрещёнку и делает ролик уникальным для алгоритмов TikTok.\n\n` +
+    `${lego(2, "🛡")} <b>Что проверяет студия?</b>\nМожно проверить кадры на возможный контент 18+. Решение о публикации принимает площадка.\n\n` +
     `${lego(3, "🎁")} <b>Как убрать плашку бесплатно?</b>\nПригласи друга по своей ссылке (/ref) и получи <b>+3 PRO-ролика</b>.`
   );
 }
@@ -1503,11 +1705,7 @@ const TOP_STREAMERS_MENU = [
 function createAuthToken(tgId) {
   if (!BOT_TOKEN || !tgId) return "";
   const id = String(tgId);
-  const sig = crypto
-    .createHmac("sha256", BOT_TOKEN)
-    .update(`cf_auth:${id}`)
-    .digest("hex")
-    .slice(0, 20);
+  const sig = crypto.createHmac("sha256", BOT_TOKEN).update(`cf_auth:${id}`).digest("hex").slice(0, 20);
   return `${id}.${sig}`;
 }
 
@@ -1517,11 +1715,7 @@ function verifyAuthToken(token) {
   if (parts.length !== 2) return null;
   const [id, sig] = parts;
   if (!/^\d+$/.test(id) || !/^[a-f0-9]{20}$/i.test(sig)) return null;
-  const expected = crypto
-    .createHmac("sha256", BOT_TOKEN)
-    .update(`cf_auth:${id}`)
-    .digest("hex")
-    .slice(0, 20);
+  const expected = crypto.createHmac("sha256", BOT_TOKEN).update(`cf_auth:${id}`).digest("hex").slice(0, 20);
   try {
     if (!crypto.timingSafeEqual(Buffer.from(sig.toLowerCase()), Buffer.from(expected))) {
       return null;
@@ -1552,9 +1746,9 @@ async function sendWelcomeCard(chatId, fromUser, user, messageId = null, hasPhot
   const tier = (user.credits || 0) > 0 ? "PRO" : "Free";
   const caption =
     `${lego(0, "👑")} <b>CLIPFARM · СТУДИЯ 9:16</b>\n\n` +
-    `Привет, <b>${displayName}</b>! Выбирай топ-клип с Twitch, а наша нейросеть за 30 секунд соберёт из него готовый TikTok или Shorts (0₽, без VPN).\n\n` +
+    `Привет, <b>${displayName}</b>! Выбирай топ-клип с Twitch, собирай до трёх роликов в день бесплатно.\n\n` +
     `${lego(1, "⚡")} <b>Залипалки + Вебка</b> (держат внимание зрителя до конца ролика)\n` +
-    `${lego(2, "🛡")} <b>Защита от теневого бана</b> + ИИ-субтитры + твой баннер\n` +
+    `${lego(2, "🛡")} <b>Проверка кадров</b> + ИИ-субтитры + твой баннер\n` +
     `${lego(3, "🔑")} <a href="${cabinetUrl}">Личный кабинет в браузере</a> (вход без пароля)\n\n` +
     `Тариф: <b>${tier}</b> · Баланс: <b>${user.credits || 0} PRO</b> · Друзей: <b>${user.referrals || 0}</b>`;
 
@@ -1583,7 +1777,7 @@ async function sendWelcomeCard(chatId, fromUser, user, messageId = null, hasPhot
 async function sendPlansMenu(chatId, messageId = null, hasPhoto = false) {
   const caption =
     `${lego(0, "⭐")} <b>ТАРИФЫ CLIPFARM PRO</b>\n\n` +
-    `<blockquote>Убирают плашку студии и дают приоритетную защиту от теневого бана. Оплата в Telegram Stars (⭐).</blockquote>\n\n` +
+    `<blockquote>Один кредит — один проект без логотипа. Исправления в открытом проекте бесплатны. Оплата в Telegram Stars (⭐).</blockquote>\n\n` +
     `${lego(1, "🟢")} <b>Старт</b>: 15 PRO-роликов за <code>150 ⭐</code> (10 ⭐/шт)\n` +
     `${lego(2, "🟡")} <b>Соло</b>: 60 PRO-роликов за <code>350 ⭐</code> (5.8 ⭐/шт)\n` +
     `${lego(3, "🔴")} <b>Ферма</b>: 200 PRO-роликов за <code>900 ⭐</code> (4.5 ⭐/шт)`;
@@ -1609,7 +1803,12 @@ async function sendProfileScreen(chatId, userId, user, messageId = null, hasPhot
 
   await sendOrEditPhotoCard(chatId, messageId, hasPhoto, "profile", caption, {
     inline_keyboard: [
-      [{ text: "📤 Поделиться ссылкой", url: `https://t.me/share/url?url=${encodeURIComponent(refUrl)}&text=${encodeURIComponent("Собирай нарезки Twitch 9:16 с вебкой, залипалками и субтитрами за 30с бесплатно")}` }],
+      [
+        {
+          text: "📤 Поделиться ссылкой",
+          url: `https://t.me/share/url?url=${encodeURIComponent(refUrl)}&text=${encodeURIComponent("Собирай нарезки Twitch 9:16 с вебкой, залипалками и субтитрами за 30с бесплатно")}`,
+        },
+      ],
       [{ text: "⭐ Пополнить PRO", callback_data: "buy_menu" }],
       [{ text: "← Главное меню", callback_data: "main_menu" }],
     ],
@@ -1628,9 +1827,16 @@ async function sendTopClipsForStreamer(chatId, login, messageId = null, hasPhoto
     periodLabel = "за всё время";
   }
   if (!data || data.clips.length === 0) {
-    await sendOrEditPhotoCard(chatId, messageId, hasPhoto, "topclips", `Клипы для <b>${escapeHtml(login)}</b> не найдены.`, {
-      inline_keyboard: [[{ text: "← К стримерам", callback_data: "top_menu" }]],
-    });
+    await sendOrEditPhotoCard(
+      chatId,
+      messageId,
+      hasPhoto,
+      "topclips",
+      `Клипы для <b>${escapeHtml(login)}</b> не найдены.`,
+      {
+        inline_keyboard: [[{ text: "← К стримерам", callback_data: "top_menu" }]],
+      },
+    );
     return;
   }
 
@@ -1643,7 +1849,9 @@ async function sendTopClipsForStreamer(chatId, login, messageId = null, hasPhoto
   const clipButtons = data.clips.slice(0, 3).map((c, idx) => [
     {
       text: `⚡ Открыть #${idx + 1} в студии`,
-      web_app: { url: `${WEBAPP_URL}?login=${encodeURIComponent(login)}&clip=${encodeURIComponent(c.slug)}` },
+      web_app: {
+        url: `${WEBAPP_URL}?login=${encodeURIComponent(login)}&period=${periodLabel === "за неделю" ? "LAST_WEEK" : periodLabel === "за месяц" ? "LAST_MONTH" : "ALL_TIME"}&clip=${encodeURIComponent(c.slug)}`,
+      },
     },
   ]);
 
@@ -1661,7 +1869,7 @@ async function sendTopClipsForStreamer(chatId, login, messageId = null, hasPhoto
           { text: "← Меню", callback_data: "main_menu" },
         ],
       ],
-    }
+    },
   );
 }
 
@@ -1768,7 +1976,7 @@ async function handleTgUpdate(update) {
         hasPhoto,
         "topclips",
         `${lego(0, "🔥")} <b>ТОП-КЛИПЫ ДНЯ</b>\n\nВыбери стримера — бот соберёт свежие клипы с кнопкой мгновенного запуска в студии:`,
-        { inline_keyboard: TOP_STREAMERS_MENU }
+        { inline_keyboard: TOP_STREAMERS_MENU },
       );
     }
     if (data.startsWith("top:")) {
@@ -1807,11 +2015,25 @@ async function handleTgUpdate(update) {
   if (!msg) return;
   const chatId = msg.chat?.id;
   const userId = msg.from?.id;
-  const text = (msg.text || "").trim();
   if (!chatId || !userId) return;
-
   if (!msg.successful_payment && !tgUserThrottle(userId)) {
     return;
+  }
+  const text = (msg.text || "").trim();
+  if (/^\/paysupport(?:@\w+)?(?:\s|$)/.test(text)) {
+    const { rows } = await sql("INSERT INTO cf_support(uid) VALUES ($1) RETURNING id", [String(userId)]);
+    if (process.env.SUPPORT_CHAT_ID)
+      await tgApi("sendMessage", {
+        chat_id: process.env.SUPPORT_CHAT_ID,
+        text: "ClipFarm /paysupport №" + rows[0].id + " · Telegram ID " + userId,
+      }).catch(() => {});
+    return tgApi("sendMessage", {
+      chat_id: chatId,
+      text:
+        "Обращение по оплате №" +
+        rows[0].id +
+        " зарегистрировано. Сохрани чек Telegram. Не отправляй коды или данные карты.",
+    });
   }
 
   if (msg.successful_payment) {
@@ -1824,6 +2046,8 @@ async function handleTgUpdate(update) {
 
     if (
       !plan ||
+      !chargeId ||
+      !payloadUid ||
       payment.currency !== "XTR" ||
       Number(payment.total_amount) !== plan.stars ||
       (payloadUid && String(payloadUid) !== String(userId))
@@ -1832,27 +2056,15 @@ async function handleTgUpdate(update) {
     }
 
     const result = await userStateQueue(async () => {
-      if (chargeId && processedPaymentIds.has(chargeId)) {
-        const { user } = await getOrCreateUser(userId);
-        return { duplicate: true, credits: user.credits || 0 };
-      }
+      const inserted = await sql(
+        "INSERT INTO cf_payments(charge,uid,stars,plan) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING charge",
+        [chargeId, String(userId), plan.stars, planKey],
+      );
+      if (!inserted.rows.length) return { duplicate: true };
       const { users, user } = await getOrCreateUser(userId);
-      if (chargeId) {
-        if (processedPaymentIds.size >= 5000) {
-          const oldestPid = processedPaymentIds.values().next().value;
-          if (oldestPid) processedPaymentIds.delete(oldestPid);
-        }
-        processedPaymentIds.add(chargeId);
-        if (!Array.isArray(user.paymentIds)) user.paymentIds = [];
-        if (user.paymentIds.includes(chargeId)) {
-          return { duplicate: true, credits: user.credits || 0 };
-        }
-        user.paymentIds.push(chargeId);
-        if (user.paymentIds.length > 50) user.paymentIds.shift();
-      }
       user.plan = planKey;
       user.credits = (user.credits || 0) + plan.credits;
-      await saveUsers(users);
+      await saveUsers(users, "payment:" + chargeId);
       return { duplicate: false, credits: user.credits };
     });
 
@@ -1879,7 +2091,7 @@ async function handleTgUpdate(update) {
       `${lego(7)} <b>2. Баннерная реклама на любых клипах</b>\n` +
       `• <a href="https://copybanner.com/">CopyBanner</a>: биржа баннеров с еженедельными выплатами за просмотры в USDT\n` +
       `• Прямые партнёрки (1win, Vavada, PIN-UP, LGaming): от <code>2 000 ₽</code> за депозит или до <code>60%</code> с оборота\n\n` +
-      `${lego(1)} <b>Собирай по 5-10 роликов в день за 30 секунд</b>\n` +
+      `${lego(1)} <b>Собирай вертикальные ролики прямо в Telegram</b>\n` +
       `Наша нейросеть сама ставит вебку, залипалку, субтитры и твой баннер (0₽, без VPN):\n` +
       `👉 @${BOT_USERNAME}`;
     return sendOrEditPhotoCard(chatId, null, false, "payouts", post1Caption, {
@@ -1899,7 +2111,7 @@ async function handleTgUpdate(update) {
       `• 1win Partners, VavadaPart, PIN-UP Partners, LGaming\n\n` +
       `${lego(3)} <b>3. Белая монетизация</b>\n` +
       `• Перелив в свой ТГ-канал и продажа рекламы через <a href="https://telega.in/">Telega.in</a>\n\n` +
-      `Собрать клип с баннером и защитой от теневого бана за 30 секунд: 👉 @${BOT_USERNAME}`;
+      `Собрать клип с баннером и субтитрами: 👉 @${BOT_USERNAME}`;
     return sendOrEditPhotoCard(chatId, null, false, "welcome", post2Caption, {
       inline_keyboard: [[{ text: "⚡ Открыть студию", web_app: { url: WEBAPP_URL } }]],
     });
@@ -1912,7 +2124,7 @@ async function handleTgUpdate(update) {
       false,
       "topclips",
       `${lego(0, "🔥")} <b>ТОП-КЛИПЫ ДНЯ</b>\n\nВыбери стримера:`,
-      { inline_keyboard: TOP_STREAMERS_MENU }
+      { inline_keyboard: TOP_STREAMERS_MENU },
     );
   }
   if (text.startsWith("/profile") || text.startsWith("/ref")) {
@@ -1940,12 +2152,12 @@ async function handleTgUpdate(update) {
   if (text.startsWith("/start")) {
     const arg = text.split(/\s+/)[1] || "";
     const isNew = await userStateQueue(async () => {
-      const users = await loadUsers();
+      const users = await loadUsers(userId);
       const fresh = !users[String(userId)];
       const { users: all, user } = await getOrCreateUser(userId);
       if (fresh && arg.startsWith("ref_")) {
         const refId = arg.slice(4);
-        if (/^\d+$/.test(refId) && refId !== String(userId) && all[refId]) {
+        if (/^\d+$/.test(refId) && refId !== String(userId) && (await loadUsers(refId))[refId]) {
           user.pendingReferrer = refId;
           await saveUsers(all);
         }
@@ -1995,6 +2207,16 @@ async function handleTgUpdate(update) {
   await sendWelcomeCard(chatId, msg.from, user);
 }
 
+app.post("/api/metrics", async (req, res) => {
+  const event = req.body?.event;
+  if (!["open", "render_started", "render_completed", "render_failed", "save_requested"].includes(event))
+    return res.sendStatus(400);
+  await sql(
+    "INSERT INTO cf_metrics(day,event) VALUES ($1,$2) ON CONFLICT(day,event) DO UPDATE SET hits=cf_metrics.hits+1",
+    [moscowDay(), event],
+  );
+  res.sendStatus(204);
+});
 app.get("/api/me", async (req, res) => {
   const tgUser = resolveRequestUser(req);
   if (!tgUser?.id) {
@@ -2011,6 +2233,7 @@ app.get("/api/me", async (req, res) => {
   res.json({
     ok: true,
     tgId: tgUser.id,
+    freeUsed: await usage(tgUser.id),
     isPro: (user.credits || 0) > 0,
     credits: user.credits || 0,
     plan: user.credits > 0 ? user.plan || "start" : "free",
@@ -2019,46 +2242,188 @@ app.get("/api/me", async (req, res) => {
   });
 });
 
-app.post("/api/credits/consume", creditLimiter, async (req, res) => {
+const EDIT_WINDOW_MS = 24 * 3600 * 1000;
+
+app.post("/api/exports/reserve", creditLimiter, async (req, res) => {
   const tgUser = resolveRequestUser(req);
   if (!tgUser?.id) {
     return res.status(401).json({ error: "Только для авторизованных пользователей ClipFarm" });
   }
-  const idemKey = String(req.headers["x-idempotency-key"] || "").trim().slice(0, 80);
-  const fullIdem = idemKey ? `${tgUser.id}:${idemKey}` : "";
+  const idemKey = String(req.headers["x-idempotency-key"] || "")
+    .trim()
+    .slice(0, 80);
+  const mode = req.body?.mode;
+  if (!idemKey || !["free", "pro"].includes(mode)) return res.sendStatus(400);
+  const uid = String(tgUser.id);
+  const result = await userStateQueue(async () => {
+    await releaseExpiredReservations(uid);
+    const { users, user } = await getOrCreateUser(uid);
+    const previous = (
+      await sql("SELECT mode, status, created, expires_at FROM cf_jobs WHERE uid=$1 AND project=$2", [
+        uid,
+        idemKey,
+      ])
+    ).rows[0];
+    if (previous) {
+      if (previous.mode !== mode) {
+        return { http: 409, ok: false, error: "Режим проекта уже выбран" };
+      }
+      if (previous.status === "done") {
+        const ageMs = Date.now() - new Date(previous.created).getTime();
+        if (ageMs > EDIT_WINDOW_MS) {
+          return {
+            http: 409,
+            ok: false,
+            error: "Окно бесплатных правок (24 ч) истекло. Создайте новый проект.",
+          };
+        }
+        return {
+          http: 200,
+          ok: true,
+          reserved: true,
+          reused: true,
+          credits: user.credits,
+          isPro: user.credits > 0,
+          freeUsed: await usage(uid),
+        };
+      }
+      await sql("UPDATE cf_jobs SET expires_at = now() + interval '15 minutes' WHERE uid=$1 AND project=$2", [
+        uid,
+        idemKey,
+      ]);
+      return {
+        http: 200,
+        ok: true,
+        reserved: true,
+        reused: false,
+        credits: user.credits,
+        isPro: user.credits > 0,
+        freeUsed: await usage(uid),
+      };
+    }
+    const count = await usage(uid);
+    if (mode === "free" && count >= 3) {
+      return {
+        http: 409,
+        ok: false,
+        error: "Сегодня уже создано 3 бесплатных ролика. Лимит обновится в 00:00 МСК.",
+      };
+    }
+    if (mode === "pro" && !user.credits) {
+      return {
+        http: 200,
+        ok: true,
+        reserved: false,
+        consumed: false,
+        isPro: false,
+        credits: 0,
+        freeUsed: count,
+      };
+    }
+    await sql(
+      "INSERT INTO cf_jobs(uid,project,mode,day,status,expires_at) VALUES ($1,$2,$3,$4,'reserved',now() + interval '15 minutes')",
+      [uid, idemKey, mode, moscowDay()],
+    );
+    if (mode === "pro") {
+      user.credits--;
+      await saveUsers(users, "reserve:" + idemKey);
+    }
+    return {
+      http: 200,
+      ok: true,
+      reserved: true,
+      reused: false,
+      credits: user.credits,
+      isPro: user.credits > 0,
+      freeUsed: await usage(uid),
+    };
+  });
+  const { http, ...body } = result;
+  return res.status(http).json(body);
+});
 
+app.post("/api/exports/release", creditLimiter, async (req, res) => {
+  const tgUser = resolveRequestUser(req);
+  if (!tgUser?.id) {
+    return res.status(401).json({ error: "Только для авторизованных пользователей ClipFarm" });
+  }
+  const idemKey = String(req.headers["x-idempotency-key"] || "")
+    .trim()
+    .slice(0, 80);
+  if (!idemKey) return res.sendStatus(400);
+  const uid = String(tgUser.id);
   const payload = await userStateQueue(async () => {
-    const now = Date.now();
-    for (const [k, v] of recentCreditKeys) {
-      if (now - v.ts > 60_000) recentCreditKeys.delete(k);
+    await releaseExpiredReservations(uid);
+    const del = await sql(
+      "DELETE FROM cf_jobs WHERE uid=$1 AND project=$2 AND status='reserved' RETURNING mode",
+      [uid, idemKey],
+    );
+    const { users, user } = await getOrCreateUser(uid);
+    if (del.rows[0]?.mode === "pro") {
+      user.credits++;
+      await saveUsers(users, "release:" + idemKey);
     }
-    if (fullIdem && recentCreditKeys.has(fullIdem)) {
-      return recentCreditKeys.get(fullIdem).payload;
-    }
+    return {
+      ok: true,
+      released: del.rows.length > 0,
+      credits: user.credits,
+      isPro: user.credits > 0,
+      freeUsed: await usage(uid),
+    };
+  });
+  return res.json(payload);
+});
 
-    const { users, user } = await getOrCreateUser(tgUser.id);
-    if ((user.credits || 0) <= 0) {
-      return { ok: true, consumed: false, isPro: false, credits: 0 };
+app.post(["/api/exports/complete", "/api/credits/consume"], creditLimiter, async (req, res) => {
+  const tgUser = resolveRequestUser(req);
+  if (!tgUser?.id) {
+    return res.status(401).json({ error: "Только для авторизованных пользователей ClipFarm" });
+  }
+  const idemKey = String(req.headers["x-idempotency-key"] || "")
+    .trim()
+    .slice(0, 80);
+  if (req.path.endsWith("/complete") && (!idemKey || !req.body?.mode)) return res.sendStatus(400);
+  const project = idemKey || crypto.randomUUID();
+  const mode = req.body?.mode ?? "pro";
+  if (!["free", "pro"].includes(mode)) return res.sendStatus(400);
+  const uid = String(tgUser.id);
+  const payload = await userStateQueue(async () => {
+    await releaseExpiredReservations(uid);
+    const { users, user } = await getOrCreateUser(uid);
+    const previous = (await sql("SELECT mode, status, created FROM cf_jobs WHERE uid=$1 AND project=$2", [uid, project]))
+      .rows[0];
+    const count = await usage(uid);
+    if (previous && previous.mode !== mode) return { ok: false, error: "Режим проекта уже выбран" };
+    if (previous) {
+      if (previous.status === "reserved") {
+        await sql("UPDATE cf_jobs SET status='done', expires_at=NULL WHERE uid=$1 AND project=$2", [uid, project]);
+      } else if (Date.now() - new Date(previous.created).getTime() > EDIT_WINDOW_MS) {
+        return { ok: false, error: "Окно бесплатных правок (24 ч) истекло. Создайте новый проект." };
+      }
+    } else {
+      if (mode === "free" && count >= 3)
+        return { ok: false, error: "Сегодня уже создано 3 бесплатных ролика. Лимит обновится в 00:00 МСК." };
+      if (mode === "pro" && !user.credits) return { ok: true, consumed: false, isPro: false, credits: 0 };
+      await sql("INSERT INTO cf_jobs(uid,project,mode,day,status) VALUES ($1,$2,$3,$4,'done')", [
+        uid,
+        project,
+        mode,
+        moscowDay(),
+      ]);
+      if (mode === "pro") {
+        user.credits--;
+        await saveUsers(users, "export:" + project);
+      }
     }
-    user.credits -= 1;
-    await saveUsers(users);
-    const out = {
+    return {
       ok: true,
       consumed: true,
-      isPro: user.credits > 0,
       credits: user.credits,
+      isPro: user.credits > 0,
+      freeUsed: await usage(uid),
     };
-    if (fullIdem) {
-      if (recentCreditKeys.size >= 2000) {
-        const oldestKey = recentCreditKeys.keys().next().value;
-        if (oldestKey) recentCreditKeys.delete(oldestKey);
-      }
-      recentCreditKeys.set(fullIdem, { ts: now, payload: out });
-    }
-    return out;
   });
-
-  res.json(payload);
+  return res.status(payload.ok ? 200 : 409).json(payload);
 });
 
 // ---------------- Bulletproof iOS / TMA MP4 Export & Telegram DM Delivery ----------------
@@ -2074,7 +2439,8 @@ app.post("/api/export/temp", exportLimiter, rawMp4Middleware, async (req, res) =
     const tgUser = resolveRequestUser(req);
     if (!tgUser?.id && !isTrustedBrowserRequest(req)) {
       return res.status(403).json({
-        error: "Загрузка временного видео доступна только из студии ClipFarm или авторизованным пользователям.",
+        error:
+          "Загрузка временного видео доступна только из студии ClipFarm или авторизованным пользователям.",
       });
     }
     const buf = req.body;
@@ -2086,9 +2452,7 @@ app.post("/api/export/temp", exportLimiter, rawMp4Middleware, async (req, res) =
         error: "Для гостей лимит временного экспорта 25 МБ. Авторизуйтесь через бота для лимита 35 МБ.",
       });
     }
-    const ownerKey = tgUser?.id
-      ? `tg:${tgUser.id}`
-      : `ip:${req.ip || req.socket?.remoteAddress || "anon"}`;
+    const ownerKey = tgUser?.id ? `tg:${tgUser.id}` : `ip:${req.ip || req.socket?.remoteAddress || "anon"}`;
     const rawName = String(req.headers["x-clipfarm-filename"] || req.query.name || "clipfarm-video.mp4");
     const rec = await exportStore.put(buf, rawName, ownerKey);
     const base = PUBLIC_API_URL || `${req.protocol}://${req.get("host")}`;
@@ -2198,151 +2562,9 @@ app.post("/api/export/send-tg", exportLimiter, rawMp4Middleware, async (req, res
 });
 
 // ---------------- TikTok Content Posting API (OAuth 2.0 Multi-Account) ----------------
-const TIKTOK_CLIENT_KEY = (process.env.TIKTOK_CLIENT_KEY || "").trim();
-const TIKTOK_CLIENT_SECRET = (process.env.TIKTOK_CLIENT_SECRET || "").trim();
-const TIKTOK_REDIRECT_URI = (
-  process.env.TIKTOK_REDIRECT_URI || `${PUBLIC_API_URL}/api/tiktok/oauth/callback`
-).trim();
-const TIKTOK_DIRECT_POST = process.env.TIKTOK_DIRECT_POST === "1";
-const tiktokOAuthStates = new Map(); // state -> { tgId, codeVerifier, exp }
-
-app.get("/api/tiktok/status", async (req, res) => {
-  const configured = Boolean(TIKTOK_CLIENT_KEY && TIKTOK_CLIENT_SECRET);
-  const tgUser = resolveRequestUser(req);
-  let accounts = [];
-  if (tgUser?.id) {
-    const { user } = await getOrCreateUser(tgUser.id);
-    accounts = (Array.isArray(user.tiktokAccounts) ? user.tiktokAccounts : []).map((a) => ({
-      openId: a.openId,
-      displayName: a.displayName || "TikTok Account",
-      username: a.username || "",
-      avatarUrl: a.avatarUrl || "",
-      connectedAt: a.connectedAt || 0,
-      expiresAt: a.expiresAt || 0,
-    }));
-  }
-  res.json({
-    ok: true,
-    configured,
-    mode: TIKTOK_DIRECT_POST ? "direct" : "inbox",
-    accounts,
-  });
-});
-
-app.get("/api/tiktok/oauth/start", oauthLimiter, (req, res) => {
-  if (!TIKTOK_CLIENT_KEY || !TIKTOK_CLIENT_SECRET) {
-    return res.status(503).json({
-      error: "TikTok API не настроен на сервере (задайте TIKTOK_CLIENT_KEY и TIKTOK_CLIENT_SECRET в Render).",
-    });
-  }
-  const tgUser = resolveRequestUser(req);
-  if (!tgUser?.id) {
-    return res.status(401).json({ error: "Авторизуйтесь через бота для привязки TikTok-аккаунтов" });
-  }
-
-  const now = Date.now();
-  for (const [k, v] of tiktokOAuthStates) {
-    if (now > v.exp) tiktokOAuthStates.delete(k);
-  }
-  if (tiktokOAuthStates.size >= 500) {
-    const oldest = tiktokOAuthStates.keys().next().value;
-    if (oldest) tiktokOAuthStates.delete(oldest);
-  }
-
-  const state = crypto.randomBytes(18).toString("hex");
-  const codeVerifier = crypto.randomBytes(32).toString("base64url");
-  const codeChallenge = crypto.createHash("sha256").update(codeVerifier).digest("base64url");
-  tiktokOAuthStates.set(state, { tgId: tgUser.id, codeVerifier, exp: now + 10 * 60_000 });
-
-  const scopes = TIKTOK_DIRECT_POST
-    ? "user.info.basic,video.upload,video.publish"
-    : "user.info.basic,video.upload";
-
-  const authUrl = new URL("https://www.tiktok.com/v2/auth/authorize/");
-  authUrl.searchParams.set("client_key", TIKTOK_CLIENT_KEY);
-  authUrl.searchParams.set("response_type", "code");
-  authUrl.searchParams.set("scope", scopes);
-  authUrl.searchParams.set("redirect_uri", TIKTOK_REDIRECT_URI);
-  authUrl.searchParams.set("state", state);
-  authUrl.searchParams.set("code_challenge", codeChallenge);
-  authUrl.searchParams.set("code_challenge_method", "S256");
-
-  res.json({ ok: true, authUrl: authUrl.toString() });
-});
-
-app.get("/api/tiktok/oauth/callback", async (req, res) => {
-  const state = String(req.query.state || "");
-  const code = String(req.query.code || "");
-  const saved = tiktokOAuthStates.get(state);
-  tiktokOAuthStates.delete(state);
-
-  const redirectBase = WEBAPP_URL.replace(/\/$/, "");
-  if (!saved || Date.now() > saved.exp || !code) {
-    return res.redirect(`${redirectBase}/?tab=farm&tt=error`);
-  }
-
-  try {
-    const tokenRes = await fetch("https://open.tiktokapis.com/v2/oauth/token/", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        client_key: TIKTOK_CLIENT_KEY,
-        client_secret: TIKTOK_CLIENT_SECRET,
-        code,
-        grant_type: "authorization_code",
-        redirect_uri: TIKTOK_REDIRECT_URI,
-        code_verifier: saved.codeVerifier,
-      }),
-    });
-    const tokenJson = await tokenRes.json();
-    if (!tokenRes.ok || !tokenJson.access_token || !tokenJson.open_id) {
-      return res.redirect(`${redirectBase}/?tab=farm&tt=token_err`);
-    }
-
-    let displayName = "TikTok Creator";
-    let username = "";
-    let avatarUrl = "";
-    try {
-      const infoRes = await fetch(
-        "https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,username,avatar_url",
-        { headers: { Authorization: `Bearer ${tokenJson.access_token}` } }
-      );
-      const infoJson = await infoRes.json();
-      const u = infoJson?.data?.user;
-      if (u) {
-        displayName = u.display_name || displayName;
-        username = u.username || "";
-        avatarUrl = u.avatar_url || "";
-      }
-    } catch {
-      // non-fatal
-    }
-
-    await userStateQueue(async () => {
-      const { users, user } = await getOrCreateUser(saved.tgId);
-      if (!Array.isArray(user.tiktokAccounts)) user.tiktokAccounts = [];
-      const entry = {
-        openId: tokenJson.open_id,
-        displayName,
-        username,
-        avatarUrl,
-        accessToken: encryptSecret(tokenJson.access_token, EXPORT_SIGNING_SECRET),
-        refreshToken: encryptSecret(tokenJson.refresh_token || "", EXPORT_SIGNING_SECRET),
-        expiresAt: Date.now() + (Number(tokenJson.expires_in) || 86400) * 1000,
-        connectedAt: Date.now(),
-      };
-      const idx = user.tiktokAccounts.findIndex((a) => a.openId === entry.openId);
-      if (idx >= 0) user.tiktokAccounts[idx] = entry;
-      else user.tiktokAccounts.push(entry);
-      await saveUsers(users);
-    });
-
-    return res.redirect(`${redirectBase}/?tab=farm&tt=connected`);
-  } catch {
-    return res.redirect(`${redirectBase}/?tab=farm&tt=error`);
-  }
-});
-
+app.get("/api/tiktok/status", (_req, res) =>
+  res.json({ ok: true, configured: false, mode: "disabled", accounts: [] }),
+);
 app.delete("/api/tiktok/accounts/:openId", async (req, res) => {
   const tgUser = resolveRequestUser(req);
   if (!tgUser?.id) return res.status(401).json({ error: "Требуется авторизация" });
@@ -2356,165 +2578,7 @@ app.delete("/api/tiktok/accounts/:openId", async (req, res) => {
   });
   res.json({ ok: true });
 });
-
-const TIKTOK_UPLOAD_SUFFIXES = ["tiktokapis.com", "tiktokcdn.com", "tiktokv.com", "tiktok.com", "byteoversea.com", "ibytedtos.com"];
-
-async function getValidTikTokAccessToken(tgId, acc) {
-  const currentToken = decryptSecret(acc.accessToken, EXPORT_SIGNING_SECRET);
-  const needsRefresh = acc.expiresAt && Date.now() > acc.expiresAt - 60_000;
-  if (currentToken && !needsRefresh) return currentToken;
-
-  const refreshToken = decryptSecret(acc.refreshToken || "", EXPORT_SIGNING_SECRET);
-  if (!refreshToken || !TIKTOK_CLIENT_KEY || !TIKTOK_CLIENT_SECRET) {
-    return currentToken;
-  }
-
-  try {
-    const refreshRes = await fetch("https://open.tiktokapis.com/v2/oauth/token/", {
-      method: "POST",
-      signal: AbortSignal.timeout(15_000),
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        client_key: TIKTOK_CLIENT_KEY,
-        client_secret: TIKTOK_CLIENT_SECRET,
-        grant_type: "refresh_token",
-        refresh_token: refreshToken,
-      }),
-    });
-    const refreshJson = await refreshRes.json();
-    if (!refreshRes.ok || !refreshJson?.access_token) {
-      return currentToken;
-    }
-
-    await userStateQueue(async () => {
-      const { users, user } = await getOrCreateUser(tgId);
-      const target = (user.tiktokAccounts || []).find((a) => a.openId === acc.openId);
-      if (target) {
-        target.accessToken = encryptSecret(refreshJson.access_token, EXPORT_SIGNING_SECRET);
-        if (refreshJson.refresh_token) {
-          target.refreshToken = encryptSecret(refreshJson.refresh_token, EXPORT_SIGNING_SECRET);
-        }
-        target.expiresAt = Date.now() + (Number(refreshJson.expires_in) || 86400) * 1000;
-        await saveUsers(users);
-      }
-    });
-    return refreshJson.access_token;
-  } catch {
-    return currentToken;
-  }
-}
-
-app.post("/api/tiktok/publish", exportLimiter, rawMp4Middleware, async (req, res) => {
-  try {
-    const tgUser = resolveRequestUser(req);
-    if (!tgUser?.id) return res.status(401).json({ error: "Требуется авторизация" });
-    const buf = req.body;
-    if (!isSafeMp4Buffer(buf)) {
-      return res.status(400).json({ error: "Некорректный MP4-файл" });
-    }
-    const openId = String(req.query.openId || "").trim();
-    const { user } = await getOrCreateUser(tgUser.id);
-    const acc = (user.tiktokAccounts || []).find((a) => a.openId === openId);
-    if (!acc || !acc.accessToken) {
-      return res.status(404).json({ error: "TikTok-аккаунт не подключён" });
-    }
-
-    let caption = "";
-    const rawCap = String(req.headers["x-clipfarm-caption"] || "").trim();
-    if (rawCap) {
-      try {
-        caption = Buffer.from(rawCap, "base64").toString("utf8").slice(0, 2200);
-      } catch {
-        caption = "";
-      }
-    }
-
-    const endpoint = TIKTOK_DIRECT_POST
-      ? "https://open.tiktokapis.com/v2/post/publish/video/init/"
-      : "https://open.tiktokapis.com/v2/post/publish/inbox/video/init/";
-
-    const bodyPayload = TIKTOK_DIRECT_POST
-      ? {
-          post_info: {
-            title: caption || "ClipFarm 9:16",
-            privacy_level: "SELF_ONLY",
-            disable_duet: false,
-            disable_comment: false,
-            disable_stitch: false,
-          },
-          source_info: {
-            source: "FILE_UPLOAD",
-            video_size: buf.length,
-            chunk_size: buf.length,
-            total_chunk_count: 1,
-          },
-        }
-      : {
-          source_info: {
-            source: "FILE_UPLOAD",
-            video_size: buf.length,
-            chunk_size: buf.length,
-            total_chunk_count: 1,
-          },
-        };
-
-    const accessToken = await getValidTikTokAccessToken(tgUser.id, acc);
-    if (!accessToken) {
-      return res.status(401).json({ error: "Токен TikTok недействителен — переподключите аккаунт" });
-    }
-
-    const initRes = await fetch(endpoint, {
-      method: "POST",
-      signal: AbortSignal.timeout(25_000),
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json; charset=UTF-8",
-      },
-      body: JSON.stringify(bodyPayload),
-    });
-    const initJson = await initRes.json();
-    const uploadUrl = initJson?.data?.upload_url;
-    const publishId = initJson?.data?.publish_id;
-    if (!initRes.ok || !uploadUrl) {
-      return res.status(502).json({
-        error: initJson?.error?.message || `TikTok init ошибка (${initRes.status})`,
-      });
-    }
-
-    const uploadCheck = validateAllowedHttpsUrl(uploadUrl, { hostSuffixes: TIKTOK_UPLOAD_SUFFIXES });
-    if (!uploadCheck.ok) {
-      return res.status(502).json({ error: `Недопустимый URL загрузки TikTok: ${uploadCheck.reason}` });
-    }
-
-    const putRes = await fetch(uploadCheck.url, {
-      method: "PUT",
-      redirect: "error",
-      signal: AbortSignal.timeout(45_000),
-      headers: {
-        "Content-Type": "video/mp4",
-        "Content-Length": String(buf.length),
-        "Content-Range": `bytes 0-${buf.length - 1}/${buf.length}`,
-      },
-      body: buf,
-    });
-
-    if (!putRes.ok) {
-      return res.status(502).json({ error: `TikTok upload ошибка (${putRes.status})` });
-    }
-
-    res.json({
-      ok: true,
-      publishId,
-      mode: TIKTOK_DIRECT_POST ? "direct" : "inbox",
-      message: TIKTOK_DIRECT_POST
-        ? "Видео отправлено в TikTok (проверьте приватность/черновик в приложении)."
-        : "Видео отправлено во входящие TikTok (Inbox) — откройте уведомление в TikTok и нажмите «Опубликовать».",
-    });
-  } catch (err) {
-    res.status(500).json({ error: err?.message || "Ошибка публикации в TikTok" });
-  }
-});
-
+app.use("/api/tiktok", (_req, res) => res.status(410).json({ error: "Публикация вручную" }));
 app.get("/api/tg/setup", tgSetupLimiter, async (req, res) => {
   try {
     if (!BOT_TOKEN) return res.status(400).json({ error: "BOT_TOKEN не задан на Render" });
@@ -2530,7 +2594,7 @@ app.get("/api/tg/setup", tgSetupLimiter, async (req, res) => {
   }
 });
 
-app.post("/api/tg/webhook/:secret", (req, res) => {
+app.post("/api/tg/webhook/:secret", async (req, res) => {
   const expected = getWebhookSecret();
   const headerToken = String(req.headers["x-telegram-bot-api-secret-token"] || "");
   const pathValid = Boolean(expected) && timingSafeEqualStr(req.params.secret, expected);
@@ -2538,10 +2602,12 @@ app.post("/api/tg/webhook/:secret", (req, res) => {
   if (!pathValid || !headerValid) {
     return res.sendStatus(403);
   }
-  res.sendStatus(200);
-  handleTgUpdate(req.body || {}).catch((err) => {
-    console.error("TG webhook error:", err?.message || err);
-  });
+  try {
+    await handleTgUpdate(req.body || {});
+    res.sendStatus(200);
+  } catch {
+    res.sendStatus(503);
+  }
 });
 
 if (process.env.NODE_ENV !== "test") {
