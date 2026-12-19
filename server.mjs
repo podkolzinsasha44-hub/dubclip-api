@@ -1,5 +1,6 @@
 import "dotenv/config";
 import express from "express";
+import { guideCommand, payoutPage, REVIEWED } from "./payoutGuide.mjs";
 import {rankChat,waveStart} from "./highlights.mjs";
 import {createServer} from "node:http";
 import {concurrency, globalBudget, readSegment, trafficSummary} from "./traffic.mjs";
@@ -627,6 +628,7 @@ app.get("/api/health", (_req, res) => {
     ok: true,
     version: "4.0",
     mode: "zero-key",
+    payoutGuideReviewed: REVIEWED,
     security: "hardened",
     ttsEngine: "edge-tts",
   });
@@ -2144,7 +2146,7 @@ function tgSendVideoMultipart(chatId, videoBuffer, filename, caption = "") {
 }
 
 function tgApi(method, payload = {}) {
-  if (process.env.NODE_ENV === "test") return Promise.resolve({ ok: true });
+  if (process.env.NODE_ENV === "test") return Promise.resolve({ ok: true, method, payload });
   if (!BOT_TOKEN) return Promise.resolve({ ok: false, description: "BOT_TOKEN not configured" });
   const body = JSON.stringify(payload);
   return new Promise((resolve, reject) => {
@@ -2265,7 +2267,7 @@ async function sendOrEditPhotoCard(chatId, messageId, hasPhoto, bannerKey, capti
       },
       reply_markup: replyMarkup,
     });
-    if (editRes?.ok) return editRes;
+    if (editRes?.ok || editRes?.description?.includes("message is not modified")) return editRes;
   }
   const photoRes = await tgApi("sendPhoto", {
     chat_id: chatId,
@@ -2284,30 +2286,26 @@ async function sendOrEditPhotoCard(chatId, messageId, hasPhoto, bannerKey, capti
   });
 }
 
-function buildGuideText() {
-  return (
-    `${lego(0, "💰")} <b>БАЗА ВЫПЛАТ ЗА НАРЕЗКИ · РФ И СНГ</b>\n\n` +
-    `${lego(1, "🔥")} <b>1. 22 проверенных канала RU-стримеров</b>\n` +
-    `• <a href="https://t.me/addlist/NahMlW1_NE42MjIy">Добавить папку каналов в 1 клик</a>\n` +
-    `• Конкурсы, выплаты за просмотры и оклады <code>30 000-95 000 ₽/мес</code>\n\n` +
-    `${lego(2, "🎯")} <b>2. Баннерная реклама на любых клипах</b>\n` +
-    `• <a href="https://copybanner.com/">CopyBanner</a>: биржа баннеров с оплатой за реальные просмотры (выплаты каждую неделю в USDT)\n` +
-    `• Партнёрки (1win, Vavada, PIN-UP, LGaming): от <code>2 000 ₽</code> за депозит или до <code>60%</code> с оборота\n\n` +
-    `${lego(3, "📢")} <b>3. Свой Telegram-канал</b>\n` +
-    `• Перелив трафика с TikTok и продажа рекламы через <a href="https://telega.in/">Telega.in</a>\n\n` +
-    `Все 22 прямые ссылки на стримеров лежат в закрепе ${REQUIRED_CHANNEL || "@knclips"}.`
-  );
+function sendGuide(chatId, page, messageId = null, hasPhoto = false) {
+  const { caption, replyMarkup } = payoutPage(page, REQUIRED_CHANNEL);
+  return sendOrEditPhotoCard(chatId, messageId, hasPhoto, "payouts", caption, replyMarkup);
 }
 
 function buildFaqText() {
-  return (
-    `${lego(4, "❓")} <b>ЧАСТЫЕ ВОПРОСЫ</b>\n\n` +
-    `${lego(0, "⚡")} <b>Как быстро собирается ролик?</b>\nЗависит от длины клипа и устройства. При первом запуске загрузятся модели.\n\n` +
-    `${lego(1, "🧩")} <b>Зачем нужны залипалки и вебка?</b>\nЗалипалка внизу экрана держит взгляд зрителя, пока идёт момент со стрима. Ролик досматривают до конца, и TikTok сам толкает его в рекомендации.\n\n` +
-    `${lego(2, "🛡")} <b>Что проверяет студия?</b>\nМожно проверить кадры на возможный контент 18+. Решение о публикации принимает площадка.\n\n` +
-    `${lego(3, "🎁")} <b>Как убрать плашку бесплатно?</b>\nПригласи друга по своей ссылке (/ref) и получи <b>+3 PRO-ролика</b>.`
-  );
+  return [
+    "❓ <b>Помощь по ClipFarm</b>",
+    "<b>С чего начать?</b>\nОткрой Радар, укажи ник на Twitch и выбери эфир. Если чата нет, открой свою запись. Используй видео, на которое у тебя есть права.",
+    "<b>Что входит в Free?</b>\nДо 3 клипов в день с подписью. PRO убирает подпись. За нового друга после подтверждения подписки можно получить 3 PRO через /ref.",
+    "<b>Куда попадает клип?</b>\nСохрани MP4 и опубликуй вручную. Время сборки зависит от устройства и длины ролика.",
+    "<b>Кто платит за просмотры?</b>\nОрганизаторы конкурсов по своим правилам. Открой /guide. Про рекламу — /ads, про условия букмекеров — /bets.",
+    "Вопрос о платеже Stars → /paysupport",
+  ].join("\n\n");
 }
+
+const FAQ_MENU = { inline_keyboard: [
+  [{ text: "💰 База выплат", callback_data: "guide" }, { text: "📣 Реклама", callback_data: "guide:ads" }],
+  [{ text: "← Главное меню", callback_data: "main_menu" }],
+] };
 
 const TOP_STREAMERS_MENU = [
   [
@@ -2366,29 +2364,30 @@ async function sendWelcomeCard(chatId, fromUser, user, messageId = null, hasPhot
   const displayName = escapeHtml(fromUser.first_name || fromUser.username || "друг");
   const tier = (user.credits || 0) > 0 ? "PRO" : "Free";
   const caption =
-    `${lego(0, "👑")} <b>CLIPFARM · СТУДИЯ 9:16</b>\n\n` +
-    `Привет, <b>${displayName}</b>! Выбирай топ-клип с Twitch, собирай до трёх роликов в день бесплатно.\n\n` +
-    `${lego(1, "⚡")} <b>Залипалки + Вебка</b> (держат внимание зрителя до конца ролика)\n` +
-    `${lego(2, "🛡")} <b>Проверка кадров</b> + ИИ-субтитры + твой баннер\n` +
-    `${lego(3, "🔑")} <a href="${cabinetUrl}">Личный кабинет в браузере</a> (вход без пароля)\n\n` +
-    `Тариф: <b>${tier}</b> · Баланс: <b>${user.credits || 0} PRO</b> · Друзей: <b>${user.referrals || 0}</b>`;
+    `${lego(0, "👑")} <b>ClipFarm · студия 9:16</b>\n\n` +
+    `Привет, <b>${displayName}</b>! Найди момент по реакции чата на Twitch или загрузи свою запись.\n\n` +
+    `<b>Собери клип</b>\nВыбери отрезок, добавь субтитры и залипалку. Проверь текст, сохрани MP4 и опубликуй вручную.\n\n` +
+    `<b>Хочешь участвовать в конкурсе?</b>\nОткрой «Базу выплат» до монтажа. Проверь сроки и можно ли добавлять рекламу.\n\n` +
+    `Free · до 3 клипов в день с подписью\n` +
+    `Тариф · <b>${tier}</b>    Баланс · <b>${user.credits || 0} PRO</b>    Друзей · <b>${user.referrals || 0}</b>`;
 
   const replyMarkup = {
     inline_keyboard: [
       [{ text: "⚡ Открыть студию в Telegram", web_app: { url: cabinetUrl } }],
       [{ text: "🌐 Личный кабинет (Safari / ПК)", url: cabinetUrl }],
       [
-        { text: "🔥 Топ-клипы дня", callback_data: "top_menu" },
+        { text: "🔥 Топ Twitch", callback_data: "top_menu" },
         { text: "⭐ Тарифы PRO", callback_data: "buy_menu" },
       ],
       [
         { text: "💰 База выплат", callback_data: "guide" },
-        { text: "🎁 +3 PRO за друга", callback_data: "ref" },
+        { text: "📣 Реклама и БК", callback_data: "guide:ads" },
       ],
       [
         { text: "👤 Профиль", callback_data: "profile" },
-        { text: "❓ FAQ", callback_data: "faq" },
+        { text: "❓ Помощь", callback_data: "faq" },
       ],
+      [{ text: "🎁 +3 PRO за друга", callback_data: "ref" }],
     ],
   };
 
@@ -2427,7 +2426,7 @@ async function sendProfileScreen(chatId, userId, user, messageId = null, hasPhot
       [
         {
           text: "📤 Поделиться ссылкой",
-          url: `https://t.me/share/url?url=${encodeURIComponent(refUrl)}&text=${encodeURIComponent("Собирай нарезки Twitch 9:16 с вебкой, залипалками и субтитрами за 30с бесплатно")}`,
+          url: `https://t.me/share/url?url=${encodeURIComponent(refUrl)}&text=${encodeURIComponent("Собирай клипы Twitch 9:16 с субтитрами в ClipFarm. До 3 клипов в день бесплатно.")}`,
         },
       ],
       [{ text: "⭐ Пополнить PRO", callback_data: "buy_menu" }],
@@ -2596,7 +2595,7 @@ async function handleTgUpdate(update) {
         messageId,
         hasPhoto,
         "topclips",
-        `${lego(0, "🔥")} <b>ТОП-КЛИПЫ ДНЯ</b>\n\nВыбери стримера — бот соберёт свежие клипы с кнопкой мгновенного запуска в студии:`,
+        `${lego(0, "🔥")} <b>Топ Twitch</b>\n\nВыбери стримера. Сначала покажем клипы за неделю, при необходимости расширим период. Условия конкурсов смотри в /guide.`,
         { inline_keyboard: TOP_STREAMERS_MENU },
       );
     }
@@ -2609,22 +2608,11 @@ async function handleTgUpdate(update) {
       const { user } = await getOrCreateUser(cb.from.id);
       return sendProfileScreen(chatId, cb.from.id, user, messageId, hasPhoto);
     }
-    if (data === "guide") {
-      const ch = (REQUIRED_CHANNEL || "@knclips").replace(/^@/, "");
-      return sendOrEditPhotoCard(chatId, messageId, hasPhoto, "payouts", buildGuideText(), {
-        inline_keyboard: [
-          [{ text: "📂 Папка 19 стримеров", url: "https://t.me/addlist/NahMlW1_NE42MjIy" }],
-          [
-            { text: `📢 Канал @${ch}`, url: `https://t.me/${ch}` },
-            { text: "← Меню", callback_data: "main_menu" },
-          ],
-        ],
-      });
+    if (data === "guide" || data.startsWith("guide:")) {
+      return sendGuide(chatId, data, messageId, hasPhoto);
     }
     if (data === "faq") {
-      return sendOrEditPhotoCard(chatId, messageId, hasPhoto, "welcome", buildFaqText(), {
-        inline_keyboard: [[{ text: "← Главное меню", callback_data: "main_menu" }]],
-      });
+      return sendOrEditPhotoCard(chatId, messageId, hasPhoto, "welcome", buildFaqText(), FAQ_MENU);
     }
     if (data.startsWith("buy:")) {
       return sendInvoiceForPlan(chatId, cb.from.id, data.split(":")[1]);
@@ -2702,41 +2690,8 @@ async function handleTgUpdate(update) {
     return;
   }
 
-  if (text.startsWith("/post1")) {
-    const post1Caption =
-      `${lego(2)} <b>ГДЕ ПЛАТЯТ ЗА НАРЕЗКИ В 2026: ПРОВЕРЕННАЯ БАЗА РФ И СНГ</b>\n\n` +
-      `Собрали только рабочие русскоязычные варианты. Без зарубежных бирж с проблемами вывода.\n\n` +
-      `${lego(0)} <b>1. 22 проверенных ТГ-канала стримеров</b>\n` +
-      `• <a href="https://t.me/addlist/NahMlW1_NE42MjIy">Добавить папку каналов в 1 клик</a>\n` +
-      `• Mellstroy, Эвелон, Строго, Zloy, Subo, Mokrivskyi, Leva2k, 5opka, Stint, T2X2, By_Owl, Дрейк, Lagoda, Kussia, Мафаня, Rostkfacekid, Meritus, Mellsher, Lida, Зубарев, Братишкин, Дипинс.\n\n` +
-      `${lego(7)} <b>2. Баннерная реклама на любых клипах</b>\n` +
-      `• <a href="https://copybanner.com/">CopyBanner</a>: биржа баннеров с еженедельными выплатами за просмотры в USDT\n` +
-      `• Прямые партнёрки (1win, Vavada, PIN-UP, LGaming): от <code>2 000 ₽</code> за депозит или до <code>60%</code> с оборота\n\n` +
-      `${lego(1)} <b>Собирай вертикальные ролики прямо в Telegram</b>\n` +
-      `Наша нейросеть сама ставит вебку, залипалку, субтитры и твой баннер (0₽, без VPN):\n` +
-      `👉 @${BOT_USERNAME}`;
-    return sendOrEditPhotoCard(chatId, null, false, "payouts", post1Caption, {
-      inline_keyboard: [
-        [{ text: "📂 Папка 22 стримеров", url: "https://t.me/addlist/NahMlW1_NE42MjIy" }],
-        [{ text: "⚡ Открыть студию", web_app: { url: WEBAPP_URL } }],
-      ],
-    });
-  }
-  if (text.startsWith("/post2")) {
-    const post2Caption =
-      `${lego(7)} <b>БАННЕРНАЯ РЕКЛАМА НА НАРЕЗКАХ: КУДА ЗАХОДИТЬ</b>\n\n` +
-      `Если у стримера нет конкурса, вешаешь баннер на его клипы и получаешь выплаты за просмотры или переходы:\n\n` +
-      `${lego(1)} <b>1. Биржа баннеров (за просмотры)</b>\n` +
-      `• <a href="https://copybanner.com/">CopyBanner</a> (еженедельные выплаты в USDT)\n\n` +
-      `${lego(2)} <b>2. Прямые партнёрки (Social / Telegram)</b>\n` +
-      `• 1win Partners, VavadaPart, PIN-UP Partners, LGaming\n\n` +
-      `${lego(3)} <b>3. Белая монетизация</b>\n` +
-      `• Перелив в свой ТГ-канал и продажа рекламы через <a href="https://telega.in/">Telega.in</a>\n\n` +
-      `Собрать клип с баннером и субтитрами: 👉 @${BOT_USERNAME}`;
-    return sendOrEditPhotoCard(chatId, null, false, "welcome", post2Caption, {
-      inline_keyboard: [[{ text: "⚡ Открыть студию", web_app: { url: WEBAPP_URL } }]],
-    });
-  }
+  const guidePage = guideCommand(text);
+  if (guidePage) return sendGuide(chatId, guidePage);
   if (text.startsWith("/pro")) return sendPlansMenu(chatId);
   if (text.startsWith("/top")) {
     return sendOrEditPhotoCard(
@@ -2744,7 +2699,7 @@ async function handleTgUpdate(update) {
       null,
       false,
       "topclips",
-      `${lego(0, "🔥")} <b>ТОП-КЛИПЫ ДНЯ</b>\n\nВыбери стримера:`,
+      `${lego(0, "🔥")} <b>Топ Twitch</b>\n\nВыбери стримера. Период укажем в подборке. Условия конкурсов смотри в /guide.`,
       { inline_keyboard: TOP_STREAMERS_MENU },
     );
   }
@@ -2752,22 +2707,8 @@ async function handleTgUpdate(update) {
     const { user } = await getOrCreateUser(userId);
     return sendProfileScreen(chatId, userId, user);
   }
-  if (text.startsWith("/guide")) {
-    const ch = (REQUIRED_CHANNEL || "@knclips").replace(/^@/, "");
-    return sendOrEditPhotoCard(chatId, null, false, "payouts", buildGuideText(), {
-      inline_keyboard: [
-        [{ text: "📂 Папка 19 стримеров", url: "https://t.me/addlist/NahMlW1_NE42MjIy" }],
-        [
-          { text: `📢 Канал @${ch}`, url: `https://t.me/${ch}` },
-          { text: "← Меню", callback_data: "main_menu" },
-        ],
-      ],
-    });
-  }
-  if (text.startsWith("/faq")) {
-    return sendOrEditPhotoCard(chatId, null, false, "welcome", buildFaqText(), {
-      inline_keyboard: [[{ text: "← Главное меню", callback_data: "main_menu" }]],
-    });
+  if (text.startsWith("/faq") || text.startsWith("/help")) {
+    return sendOrEditPhotoCard(chatId, null, false, "welcome", buildFaqText(), FAQ_MENU);
   }
 
   if (text.startsWith("/start")) {
@@ -2800,6 +2741,7 @@ async function handleTgUpdate(update) {
       });
     }
 
+    if (["guide", "ads", "bets"].includes(arg)) return sendGuide(chatId, guideCommand("/" + arg));
     if (arg.startsWith("buy_")) {
       const planKey = arg.slice(4);
       if (PLANS[planKey]) {

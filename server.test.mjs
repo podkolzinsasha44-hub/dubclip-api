@@ -1,5 +1,6 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { payoutPage, REVIEWED } from "./payoutGuide.mjs";
 import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
@@ -92,6 +93,84 @@ before(async () => {
 
 after(async () => {
   await new Promise((resolve) => server.close(resolve));
+});
+
+describe("Telegram payout directory", () => {
+  const cmd = (text, id = 78200) =>
+    handleTgUpdate({ message: { chat: { id }, from: { id }, text } });
+  const click = (data, id) => handleTgUpdate({ callback_query: {
+    id: "menu-" + id, from: { id }, data,
+    message: { message_id: 23, photo: [{}], chat: { id } },
+  } });
+
+  it("uses the same guide for old shortcuts, new commands and the main menu", async () => {
+    for (const [command, key] of [
+      ["/guide", "guide"], ["/guide@clipfarm_app_bot", "guide"], ["/post1", "guide"],
+      ["/post2", "guide:ads"], ["/ads", "guide:ads"], ["/bets", "guide:bets"],
+    ]) {
+      const result = await cmd(command);
+      const page = payoutPage(key, process.env.REQUIRED_CHANNEL);
+      assert.equal(result.method, "sendPhoto");
+      assert.equal(result.payload.caption, page.caption);
+      assert.deepEqual(result.payload.reply_markup, page.replyMarkup);
+    }
+    const faq = await cmd("/faq");
+    assert.match(faq.payload.caption, /\/paysupport/);
+    assert.ok(faq.payload.reply_markup.inline_keyboard.flat().some(b => b.callback_data === "guide"));
+    assert.equal(payoutPage("guide:removed").caption, payoutPage("guide").caption);
+    const health = await (await fetch(baseUrl + "/api/health")).json();
+    assert.equal(health.payoutGuideReviewed, REVIEWED);
+  });
+
+  it("edits one Telegram card for every reachable screen with valid links and captions", async () => {
+    const pages = new Set(["guide"]);
+    let id = 78300;
+    for (const key of pages) {
+      const result = await click(key, ++id);
+      assert.equal(result.method, "editMessageMedia");
+      const {media, reply_markup, message_id} = result.payload;
+      assert.equal(message_id, 23);
+      assert.equal(media.parse_mode, "HTML");
+      assert.ok(media.caption.length <= 1024, key);
+      assert.doesNotMatch(media.caption, /22 проверенных|60% с оборота|на любых клипах|каждую неделю в USDT/i);
+      const keys = reply_markup.inline_keyboard.flat();
+      assert.ok(keys.some(b => b.callback_data === "main_menu"));
+      if (key !== "guide") assert.ok(keys.some(b => b.callback_data === "guide"), key);
+      for (const b of keys) {
+        if (b.url) {
+          const url = new URL(b.url);
+          assert.equal(url.protocol, "https:");
+          assert.ok(!url.pathname.startsWith("/addlist/"));
+        } else {
+          assert.ok(Buffer.byteLength(b.callback_data) <= 64);
+          if (b.callback_data !== "main_menu") pages.add(b.callback_data);
+        }
+      }
+      if (key !== "guide") assert.notEqual(media.caption, payoutPage("guide").caption);
+    }
+    assert.equal(pages.size, 14);
+    assert.match(payoutPage("guide:bets").caption, /NGR/);
+    assert.match(payoutPage("guide:ads").caption, /PNG/);
+    assert.match(payoutPage("guide:risk").caption, /модерацию/);
+    assert.match(payoutPage("guide:calc").caption, /3 000 ₽/);
+  });
+
+  it("keeps all eight source posts one tap away from the appropriate detail screen", () => {
+    const sources = {
+      zloy: "ZLOYnEdit/222", evelone: "EveloneTiktok/4",
+      mokr: "mokrivskiytiktok/11", leva: "levatiktok/18",
+      guaca: "guacamolletiktok/29", subo: "subo_narezki/610",
+      strogo: "strogotiktok/50", mell: "mellstroytiktok/373",
+    };
+    const index = payoutPage("guide").replyMarkup.inline_keyboard.flat();
+    for (const [id, source] of Object.entries(sources)) {
+      const key = "guide:" + id;
+      assert.ok(index.some(b => b.callback_data === key));
+      const page = payoutPage(key);
+      assert.ok(page.caption.includes(REVIEWED));
+      assert.ok(page.replyMarkup.inline_keyboard.flat().some(b => b.url === "https://t.me/" + source));
+    }
+  });
 });
 
 describe("Security primitives", () => {
