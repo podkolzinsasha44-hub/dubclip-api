@@ -1,3 +1,4 @@
+import { groups, advertiserCount, DIRECTORY_DATE } from "./advertisers.mjs";
 // Editorial review date. Never replace this with the server clock.
 export const REVIEWED = "19.12.2026";
 const sources = [
@@ -57,13 +58,54 @@ const back = action("← База выплат", "guide");
 const ads = action("📣 Реклама", "guide:ads");
 const menu = action("Главное меню", "main_menu");
 const risk = action("⚠️ Риски и отказ", "guide:risk");
-const bets = action("18+ · Букмекеры", "guide:bets");
+const bets = action("18+ · Ставки и игры", "guide:bets");
 const check = action("📋 До публикации", "guide:check");
 const calc = action("🧮 Примеры расчёта", "guide:calc");
 const legal = link("Ст. 27 закона РФ", "https://www.consultant.ru/document/cons_doc_LAW_58968/542c1d26e7bf4493d8f54c8ea2edf498dd68e6b2/");
 const policy = link("TikTok Ads", "https://ads.tiktok.com/resources/help/article/tiktok-ads-policy-gambling-and-games?lang=ru");
 const terms = link("Как читают условия", "https://docs.affiliatecontrol.com/ru/user-guide/marketing-tools/offers/");
 const card = (caption, rows) => ({ caption, replyMarkup: { inline_keyboard: rows } });
+
+
+const catalog = action("📚 Каталог", "guide:catalog");
+const pitch = action("✉️ Что написать", "guide:pitch");
+const adults = action("Мне есть 18 · Справочник", "guide:adult");
+const gamblingLaw = link("Ст. 5 · 244-ФЗ", "https://www.consultant.ru/document/cons_doc_LAW_64924/d6fb3580fbd6ef3e662688c02af241894aa7f3a6/");
+function pairs(buttons) {
+  const rows = [];
+  for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2));
+  return rows;
+}
+
+function categoryPage(group) {
+  const lines = group.entries.map(([brand, detail]) => "<b>" + brand + "</b> · " + detail);
+  const links = group.entries.map(([brand, , url]) => link(brand + " ↗", "https://" + url));
+  const controls = group.adult
+    ? [[legal, gamblingLaw], [action("← Раздел 18+", "guide:adult"), risk]]
+    : [[pitch, calc]];
+  return card(
+    "<b>" + group.title + "</b> · " + DIRECTORY_DATE + "\n" + group.intro +
+    "\n\n" + lines.join("\n\n") + "\n\nКнопки ↗ открывают страницы программ.",
+    [...pairs(links), ...controls, [catalog, ads], [back, menu]],
+  );
+}
+
+function catalogPage(adult) {
+  const buttons = groups.filter(g => Boolean(g.adult) === adult)
+    .map(g => action(g.label + " · " + g.entries.length, "guide:brand:" + g.id));
+  if (adult) return card(
+    "🔞 <b>Проверка условий · 18+</b>\n\n" +
+    "Для аудитории РФ не размещай рекламу онлайн-казино. У букмекеров ограничены места показа. Обычная нарезка в TikTok не входит в перечень спортивных площадок.\n\n" +
+    "Сверь страну, возраст зрителей, закон и правила площадки. Если нет подтверждения законности, откажись от заказа.",
+    [...pairs(buttons), [legal, gamblingLaw], [policy, risk], [bets, catalog], [back, menu]],
+  );
+  return card(
+    "📚 <b>Рекламодатели и программы · " + advertiserCount + "</b>\nСсылки проверены " + DIRECTORY_DATE + "\n\n" +
+    "Нужна оплата за ролик? Открой «Прямая реклама». В магазинах обычно платят за покупки по ссылке. В игровых студиях возможны бонусы вместо денег.\n\n" +
+    "Сначала уточни, берут ли нарезки чужих эфиров, открыты ли заявки из твоей страны и как получить выплату. Упоминание в справочнике не означает партнёрства с ClipFarm.",
+    [...pairs([...buttons, bets]), [pitch, risk], [ads, back], [menu]],
+  );
+}
 
 function index(channel) {
   const name = /^@?[a-zA-Z0-9_]{5,32}$/.test(channel) ? channel.replace(/^@/, "") : "knclips";
@@ -85,6 +127,7 @@ export function guideCommand(text) {
   switch (command) {
     case "/guide": case "/post1": return "guide";
     case "/ads": case "/post2": return "guide:ads";
+    case "/brands": return "guide:catalog";
     case "/bets": return "guide:bets";
     default: return null;
   }
@@ -101,7 +144,19 @@ export function payoutPage(key, channel = "@knclips") {
         [link("Последние посты", "https://t.me/" + item.channel), check], [back, menu]],
     );
   }
+  const group = groups.find(g => key === "guide:brand:" + g.id);
+  if (group) return categoryPage(group);
   switch (key) {
+    case "guide:catalog": return catalogPage(false);
+    case "guide:adult": return catalogPage(true);
+    case "guide:pitch":
+      return card(
+        "✉️ <b>Предложение рекламодателю</b>\nЗамени скобки и приложи ссылку на лучший ролик.\n\n" +
+        "<code>Здравствуйте! Веду [канал] про [игра]. У последних 10 роликов медиана [число] просмотров, основная аудитория из [страны]. Пример — [ссылка].\n\n" +
+        "Предлагаю [формат] на [дата] за [сумма]. Подходит ли вам такой формат? Какие требования к ролику и отчёту?</code>\n\n" +
+        "До монтажа обсуди срок оплаты, маркировку, правки и права на повторное использование видео.",
+        [[catalog, check], [ads, risk], [back, menu]],
+      );
     case "guide:check":
       return card(
         "📋 <b>До публикации</b>\n\n" +
@@ -113,21 +168,22 @@ export function payoutPage(key, channel = "@knclips") {
       );
     case "guide:ads":
       return card(
-        "📣 <b>Реклама в нарезках</b>\n\n" +
+        "📣 <b>Реклама в нарезках</b>\n/brands · Каталог рекламодателей и программ\n\n" +
         "<b>Баннер за показы</b>\nНа CopyBanner проверь доступные задания. Уточни площадку, ограничения по странам, оплату за 1 000 принятых показов, лимит бюджета и дату сверки.\n\n" +
         "<b>Прямое размещение</b>\nСогласуй макет, срок, место в кадре и фиксированную сумму письменно. Проверь права на видео и требования к маркировке.\n\n" +
         "<b>В студии</b>\nМонтаж → Субтитры и баннер → Баннер (PNG / JPG). Проверь, что текст читается. Если правила конкурса требуют скрыть рекламу, оставь клип без баннера.",
-        [[link("CopyBanner", "https://copybanner.com/"), link("Правила TikTok", "https://ads.tiktok.com/resources/help/article/about-the-content-disclosure-setting-for-creators")],
+        [[action("📚 Рекламодатели · " + advertiserCount, "guide:catalog")], [pitch],
+          [link("CopyBanner", "https://copybanner.com/"), link("Правила TikTok", "https://ads.tiktok.com/resources/help/article/about-the-content-disclosure-setting-for-creators")],
           [bets, risk], [calc, check], [back, menu]],
       );
     case "guide:bets":
       return card(
-        "🔞 <b>Букмекеры · как устроена оплата</b>\n\n" +
+        "🔞 <b>Ставки и игры · как устроена оплата</b>\nСправочник для взрослых — под описанием.\n\n" +
         "<b>CPA</b> — фиксированная сумма за подтверждённое действие. Регистрация или депозит сами по себе могут не засчитываться.\n\n" +
         "<b>RevShare</b> — доля от чистого дохода оператора (NGR) по договору. Уточни вычеты и перенос убытка на следующий месяц.\n\n" +
         "<b>Гибрид</b> сочетает обе модели. Холд — срок проверки до подтверждения суммы. Запроси срок, минимум вывода, валюту, комиссии и причины отказа.\n\n" +
         "В РФ для такой рекламы в интернете есть отдельные ограничения. Обычная нарезка в TikTok не входит в перечень разрешённых спортивных площадок. Пометка 18+ сама по себе разрешения не даёт.",
-        [[legal, policy], [terms], [calc, risk], [ads, back], [menu]],
+        [[adults], [legal, policy], [terms], [calc, risk], [ads, back], [menu]],
       );
     case "guide:calc":
       return card(

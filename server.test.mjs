@@ -106,7 +106,7 @@ describe("Telegram payout directory", () => {
   it("uses the same guide for old shortcuts, new commands and the main menu", async () => {
     for (const [command, key] of [
       ["/guide", "guide"], ["/guide@clipfarm_app_bot", "guide"], ["/post1", "guide"],
-      ["/post2", "guide:ads"], ["/ads", "guide:ads"], ["/bets", "guide:bets"],
+      ["/post2", "guide:ads"], ["/ads", "guide:ads"], ["/brands", "guide:catalog"], ["/start brands", "guide:catalog"], ["/bets", "guide:bets"],
     ]) {
       const result = await cmd(command);
       const page = payoutPage(key, process.env.REQUIRED_CHANNEL);
@@ -120,6 +120,7 @@ describe("Telegram payout directory", () => {
     assert.equal(payoutPage("guide:removed").caption, payoutPage("guide").caption);
     const health = await (await fetch(baseUrl + "/api/health")).json();
     assert.equal(health.payoutGuideReviewed, REVIEWED);
+    assert.equal(health.advertiserCount, 50);
   });
 
   it("edits one Telegram card for every reachable screen with valid links and captions", async () => {
@@ -148,11 +149,42 @@ describe("Telegram payout directory", () => {
       }
       if (key !== "guide") assert.notEqual(media.caption, payoutPage("guide").caption);
     }
-    assert.equal(pages.size, 14);
+    assert.equal(pages.size, 28);
     assert.match(payoutPage("guide:bets").caption, /NGR/);
     assert.match(payoutPage("guide:ads").caption, /PNG/);
     assert.match(payoutPage("guide:risk").caption, /модерацию/);
     assert.match(payoutPage("guide:calc").caption, /3 000 ₽/);
+  });
+
+  it("separates direct contacts, referral programs and adult-only references", () => {
+    const buttons = key => payoutPage(key).replyMarkup.inline_keyboard.flat();
+    const routes = key => buttons(key).map(b => b.callback_data).filter(Boolean);
+    const categories = key => routes(key).filter(k => k.startsWith("guide:brand:"));
+    assert.ok(routes("guide:ads").includes("guide:catalog"));
+    assert.ok(routes("guide:bets").includes("guide:adult"));
+    assert.match(buttons("guide:bets").find(b => b.callback_data === "guide:adult").text, /18/);
+    const regular = categories("guide:catalog");
+    const adult = categories("guide:adult");
+    assert.equal(regular.length, 9);
+    assert.deepEqual(adult, ["guide:brand:sports", "guide:brand:igaming"]);
+    assert.ok(!regular.some(k => adult.includes(k)));
+    const brands = new Set(), links = new Set();
+    for (const k of [...regular, ...adult]) {
+      assert.ok(routes(k).includes("guide:catalog"));
+      for (const {text, url} of buttons(k).filter(b => b.text.endsWith("↗"))) {
+        assert.ok(!new URL(url).search);
+        brands.add(text);
+        links.add(url);
+      }
+    }
+    assert.match(payoutPage("guide:brand:games").caption, /Приём заявок WEST закрыт/);
+    assert.equal(brands.size, 50);
+    assert.equal(links.size, 50);
+    assert.ok(links.has("https://playerok.com/contacts"));
+    assert.ok(links.has("https://dragon4partners.com/terms-and-conditions"));
+    assert.match(payoutPage("guide:brand:direct").caption, /reklama@playerok\.com/);
+    assert.match(payoutPage("guide:brand:igaming").caption, /запрещена/);
+    assert.equal(payoutPage("guide:brand:unknown").caption, payoutPage("guide").caption);
   });
 
   it("keeps all eight source posts one tap away from the appropriate detail screen", () => {

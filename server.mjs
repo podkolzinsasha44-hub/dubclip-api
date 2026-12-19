@@ -1,5 +1,6 @@
 import "dotenv/config";
 import express from "express";
+import { advertiserCount } from "./advertisers.mjs";
 import { guideCommand, payoutPage, REVIEWED } from "./payoutGuide.mjs";
 import {rankChat,waveStart} from "./highlights.mjs";
 import {createServer} from "node:http";
@@ -629,6 +630,7 @@ app.get("/api/health", (_req, res) => {
     version: "4.0",
     mode: "zero-key",
     payoutGuideReviewed: REVIEWED,
+    advertiserCount,
     security: "hardened",
     ttsEngine: "edge-tts",
   });
@@ -2297,7 +2299,7 @@ function buildFaqText() {
     "<b>С чего начать?</b>\nОткрой Радар, укажи ник на Twitch и выбери эфир. Если чата нет, открой свою запись. Используй видео, на которое у тебя есть права.",
     "<b>Что входит в Free?</b>\nДо 3 клипов в день с подписью. PRO убирает подпись. За нового друга после подтверждения подписки можно получить 3 PRO через /ref.",
     "<b>Куда попадает клип?</b>\nСохрани MP4 и опубликуй вручную. Время сборки зависит от устройства и длины ролика.",
-    "<b>Кто платит за просмотры?</b>\nОрганизаторы конкурсов по своим правилам. Открой /guide. Про рекламу — /ads, про условия букмекеров — /bets.",
+    "<b>Кто платит за просмотры?</b>\nОрганизаторы конкурсов по своим правилам. Открой /guide. Каталог рекламодателей — /brands, размещения — /ads, условия 18+ — /bets.",
     "Вопрос о платеже Stars → /paysupport",
   ].join("\n\n");
 }
@@ -2381,7 +2383,7 @@ async function sendWelcomeCard(chatId, fromUser, user, messageId = null, hasPhot
       ],
       [
         { text: "💰 База выплат", callback_data: "guide" },
-        { text: "📣 Реклама и БК", callback_data: "guide:ads" },
+        { text: "📣 Рекламодатели", callback_data: "guide:catalog" },
       ],
       [
         { text: "👤 Профиль", callback_data: "profile" },
@@ -2741,7 +2743,7 @@ async function handleTgUpdate(update) {
       });
     }
 
-    if (["guide", "ads", "bets"].includes(arg)) return sendGuide(chatId, guideCommand("/" + arg));
+    if (["guide", "ads", "bets", "brands"].includes(arg)) return sendGuide(chatId, guideCommand("/" + arg));
     if (arg.startsWith("buy_")) {
       const planKey = arg.slice(4);
       if (PLANS[planKey]) {
