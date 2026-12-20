@@ -628,7 +628,7 @@ app.get("/api/health", (_req, res) => {
   res.json({
     ok: true,
     version: "4.0",
-    radarBuild: "5.1-qwen",
+    radarBuild: "5.1-speech",
     mode: "zero-key",
     payoutGuideReviewed: REVIEWED,
     advertiserCount,
@@ -1646,6 +1646,9 @@ const VOD_ALLOWED_SUFFIXES = [
 ];
 const MAX_VOD_SEG_BYTES = 45 * 1024 * 1024;
 
+import { issueSpeechTicket, speechCache } from "./vodSpeech.mjs";
+app.post("/api/twitch/vod/speech", createRateLimiter({max:30,windowMs:60_000}), audioJson, speechCache);
+
 app.get("/api/twitch/vod/:id/segment", mediaProxyLimiter, segmentLimiter, heavyJobs, async (req, res) => {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 45_000);
@@ -1768,11 +1771,15 @@ app.get("/api/twitch/vod/:id/segment", mediaProxyLimiter, segmentLimiter, heavyJ
     }
 
     res.setHeader("Content-Type", mapUrl ? "video/mp4" : "video/mp2t");
-    res.setHeader("Access-Control-Expose-Headers", "X-Segment-Start, X-Segment-Duration, X-Segment-Format");
+    const video = Buffer.concat(chunks);
+    const digest = crypto.createHash("sha256").update(video).digest("hex");
+    res.setHeader("Cache-Control","private, no-store");
+    res.setHeader("X-Speech-Ticket", issueSpeechTicket(`v1:${vodId}:${actualStart}:${digest}`, Math.max(5,Math.round(actualDuration))));
+    res.setHeader("Access-Control-Expose-Headers", "X-Segment-Start, X-Segment-Duration, X-Segment-Format, X-Speech-Ticket");
     res.setHeader("X-Segment-Start", String(Math.round(actualStart)));
     res.setHeader("X-Segment-Duration", String(Math.max(5, Math.round(actualDuration))));
     res.setHeader("X-Segment-Format", mapUrl ? "mp4" : "ts");
-    return res.send(Buffer.concat(chunks));
+    return res.send(video);
   } catch (err) {
     controller.abort();
     if(res.destroyed)return;

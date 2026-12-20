@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS cf_clip_snapshots(slug text NOT NULL, login text NOT 
 CREATE INDEX IF NOT EXISTS cf_clip_snap_idx ON cf_clip_snapshots(slug, captured DESC);
 CREATE TABLE IF NOT EXISTS cf_stream_buckets(login text NOT NULL, stream_key text NOT NULL, bucket_sec integer NOT NULL, messages integer NOT NULL, unique_users integer NOT NULL, laugh integer NOT NULL, shock integer NOT NULL, clip_req integer NOT NULL, hype integer NOT NULL, fail integer NOT NULL, created timestamptz DEFAULT now(), PRIMARY KEY(login, stream_key, bucket_sec));
 CREATE TABLE IF NOT EXISTS cf_vod_analyses(vod_id text PRIMARY KEY, login text NOT NULL, payload jsonb NOT NULL, created timestamptz DEFAULT now());
+CREATE TABLE IF NOT EXISTS cf_vod_speech(segment text PRIMARY KEY, payload jsonb NOT NULL, created timestamptz NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS cf_vod_speech_age ON cf_vod_speech(created DESC);
 `;
 if (testing) await db.exec(schema);
 else await db.query(schema);

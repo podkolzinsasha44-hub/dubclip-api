@@ -804,6 +804,29 @@ describe("Admission controls", () => {
   });
 });
 
+it("shares Whisper words only for matching Twitch media and model", async t => {
+  const {issueSpeechTicket,speechCache} = await import("./vodSpeech.mjs");
+  const {default:express} = await import("express");
+  const listener = express().post("/",express.json(),speechCache).listen(0,"127.0.0.1");
+  t.after(()=>listener.close());
+  await new Promise(resolve=>listener.once("listening",resolve));
+  const send = (ticket, speech, model="small") => fetch("http://127.0.0.1:"+listener.address().port, {
+    method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ticket,model,speech})
+  });
+  const cue = {start:0,end:2,text:"Вот это"};
+  const speech = {actualModel:"small",phrases:[cue],subtitles:[{...cue,offsets:[0,1]}]};
+  const first = issueSpeechTicket("a",10);
+  assert.equal((await send("unknown",speech)).status,400);
+  assert.equal(await (await send(first)).json(),null);
+  assert.equal((await send(first,{...speech,phrases:[{...cue,end:12}]})).status,422);
+  assert.equal((await send(first,speech)).status,204);
+  assert.equal((await send(first,speech)).status,400);
+  const second = issueSpeechTicket("a",10);
+  assert.deepEqual(await (await send(second)).json(),speech);
+  assert.equal(await (await send(second,undefined,"turbo")).json(),null);
+  assert.equal(await (await send(issueSpeechTicket("b",10))).json(),null);
+});
+
 describe("VOD shortlisting",()=>{
   it("supports visual search without caching an unavailable chat", async () => {
     const client = globalThis.fetch;
