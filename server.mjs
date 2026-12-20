@@ -628,6 +628,7 @@ app.get("/api/health", (_req, res) => {
   res.json({
     ok: true,
     version: "4.0",
+    radarBuild: "5.1-qwen",
     mode: "zero-key",
     payoutGuideReviewed: REVIEWED,
     advertiserCount,
@@ -1303,6 +1304,77 @@ app.get("/api/twitch/vods", clipsLimiter, metadataSlots, async (req, res) => {
   }
 });
 
+
+// Public preview sheets only. Twitch permits display but omits CORS for canvas reads.
+app.get("/api/twitch/vod/:id/sheet/:number", clipsLimiter, metadataSlots, async (req,res)=>{
+  const {id,number}=req.params;
+  if(!/^\d{6,16}$/.test(id)||!/^[0-3]$/.test(number))return res.sendStatus(400);
+  try {
+    const data=await getCachedVodAnalysis(id);
+    const match=data?.vod?.thumbnailURL?.match(/^https:\/\/static-cdn\.jtvnw\.net\/cf_vods\/([a-z0-9]+)\/([a-zA-Z0-9_-]+)\/+thumb\//);
+    if(!match)return res.sendStatus(404);
+    const url=`https://${match[1]}.cloudfront.net/${match[2]}/storyboards/${id}-high-${number}.jpg`;
+    const r=await fetch(url,{signal:AbortSignal.timeout(6000),redirect:"error"});
+    if(!r.ok||!r.headers.get("content-type")?.startsWith("image/jpeg"))return res.sendStatus(404);
+    const chunks=[];
+    let size=0;
+    for await(const chunk of r.body) {
+      size+=chunk.length;
+      if(size>2500000)return res.sendStatus(413);
+      chunks.push(chunk);
+    }
+    res.set("Cache-Control","public, max-age=3600").type("image/jpeg").send(Buffer.concat(chunks));
+  } catch { if(!res.destroyed)res.sendStatus(502); }
+});
+
+// Only for an explicit on-device review. Never persist chat bodies or author IDs.
+const contextLimiter=createRateLimiter({max:4,windowMs:60_000});
+app.get("/api/twitch/vod/:id/context", clipsLimiter, contextLimiter, heavyJobs, async (req, res) => {
+  const id = String(req.params.id);
+  if (!/^\d{6,16}$/.test(id)) return res.status(400).json({error:"Некорректный ID"});
+  res.setHeader("Cache-Control","private, no-store");
+  const ctrl = new AbortController();
+  res.once("close",()=>ctrl.abort());
+  const signal = AbortSignal.any([ctrl.signal,AbortSignal.timeout(22000)]);
+  const rows = [];
+  try {
+    const data = await getCachedVodAnalysis(id);
+    const candidates = (data?.moments || []).slice(0,12);
+    for(let i=0;i<candidates.length && !signal.aborted;i+=4) {
+      await Promise.all(candidates.slice(i,i+4).map(async m=>{
+        const off = Math.max(0, Math.floor(m.burstStart ?? m.peak) - 2);
+        try {
+          const resp = await fetch(TWITCH_GQL_URL,{
+            method:"POST",signal:AbortSignal.any([signal,AbortSignal.timeout(6500)]),
+            headers:{"Client-ID":TWITCH_CLIENT_ID,"Content-Type":"application/json"},
+            body:JSON.stringify({
+              query:"query($id:ID!,$off:Int!){video(id:$id){comments(contentOffsetSeconds:$off){edges{node{contentOffsetSeconds commenter{id} message{fragments{text}}}}}}}",
+              variables:{id,off}
+            })
+          });
+          if (!resp.ok) return;
+          const nodes=(await resp.json())?.data?.video?.comments?.edges || [];
+          const authors=new Set(), messages=new Set();
+          for(const {node} of nodes) {
+            const t=Number(node?.contentOffsetSeconds);
+            if(!Number.isFinite(t)||t<off||t>off+18)continue;
+            const line=(node.message?.fragments||[]).map(f=>f.text||"").join("")
+              .replace(/https?:\/\/\S+|www\.\S+|\S+@\S+|@\S+|\+?\d[\d ()-]{6,}\d/giu," ")
+              .replace(/[<>|\x00-\x1f]/g," ").replace(/\s+/g," ").trim().slice(0,88);
+            const author=node.commenter?.id;
+            if(!line || line.startsWith("!") || (author && authors.has(author)))continue;
+            if(author) authors.add(author);
+            messages.add(line);
+            if(messages.size>=8)break;
+          }
+          if(messages.size)rows.push({peak:m.peak,lines:[...messages]});
+        } catch { /* one missing window should not lose other candidates */ }
+      }));
+    }
+    if(!res.destroyed)res.json({ok:true,rows});
+  } catch { if(!res.destroyed)res.status(503).json({error:"Контекст чата недоступен"}); }
+});
+
 app.get("/api/twitch/vod/:id/analyze", clipsLimiter, analysisLimiter, heavyJobs, async (req,res)=>{
   const disconnect=new AbortController();
   res.once("close",()=>disconnect.abort());
@@ -1461,7 +1533,7 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, analysisLimiter, heavyJobs,
     });
 
     signal.throwIfAborted();
-    if(!samples.length)return res.status(502).json({error:"Twitch не вернул чат. Проверь локальную запись по звуку."});
+    if(!analyzedMessages && req.query.allowSilent !== "1")return res.status(502).json({error:"Twitch не вернул чат. Проверь локальную запись по звуку."});
     const moments=rankChat(samples).map(s=>({
       peak:s.peak, score:s.score, ratio:s.ratio, messages:s.count, viewers:s.uniqueUsers,
       emotion:s.emotion||undefined, title:(s.emotion||"Всплеск")+" в чате",
@@ -1554,7 +1626,7 @@ app.get("/api/twitch/vod/:id/analyze", clipsLimiter, analysisLimiter, heavyJobs,
     };
 
     signal.throwIfAborted();
-    await saveVodAnalysis(vodId, login, payload).catch(() => {});
+    if (analyzedMessages > 0) await saveVodAnalysis(vodId, login, payload).catch(() => {});
     return res.json({ ok: true, cached: false, ...payload });
   } catch (err) {
     if (res.destroyed) return;
@@ -2358,7 +2430,7 @@ function resolveRequestUser(req) {
 function buildCabinetUrl(tgId) {
   const base = WEBAPP_URL.replace(/\/$/, "");
   const token = createAuthToken(tgId);
-  return token ? `${base}/?key=${encodeURIComponent(token)}` : `${base}/`;
+  return token ? `${base}/?key=${encodeURIComponent(token)}&v=51` : `${base}/?v=51`;
 }
 
 async function sendWelcomeCard(chatId, fromUser, user, messageId = null, hasPhoto = false) {
@@ -2367,8 +2439,8 @@ async function sendWelcomeCard(chatId, fromUser, user, messageId = null, hasPhot
   const tier = (user.credits || 0) > 0 ? "PRO" : "Free";
   const caption =
     `${lego(0, "👑")} <b>ClipFarm · студия 9:16</b>\n\n` +
-    `Привет, <b>${displayName}</b>! Найди момент по реакции чата на Twitch или загрузи свою запись.\n\n` +
-    `<b>Собери клип</b>\nВыбери отрезок, добавь субтитры и залипалку. Проверь текст, сохрани MP4 и опубликуй вручную.\n\n` +
+    `Привет, <b>${displayName}</b>! Открой Radar 5.1, выбери момент на Twitch или загрузи свою запись.\n\n` +
+    `<b>Собери клип</b>\nПосмотри превью, уточни границы и добавь субтитры. Проверь текст, сохрани MP4 и опубликуй вручную.\n\n` +
     `<b>Хочешь участвовать в конкурсе?</b>\nОткрой «Базу выплат» до монтажа. Проверь сроки и можно ли добавлять рекламу.\n\n` +
     `Free · до 3 клипов в день с подписью\n` +
     `Тариф · <b>${tier}</b>    Баланс · <b>${user.credits || 0} PRO</b>    Друзей · <b>${user.referrals || 0}</b>`;
@@ -2472,7 +2544,7 @@ async function sendTopClipsForStreamer(chatId, login, messageId = null, hasPhoto
     {
       text: `⚡ Открыть #${idx + 1} в студии`,
       web_app: {
-        url: `${WEBAPP_URL}?login=${encodeURIComponent(login)}&period=${periodLabel === "за неделю" ? "LAST_WEEK" : periodLabel === "за месяц" ? "LAST_MONTH" : "ALL_TIME"}&clip=${encodeURIComponent(c.slug)}`,
+        url: `${WEBAPP_URL}?v=51&login=${encodeURIComponent(login)}&period=${periodLabel === "за неделю" ? "LAST_WEEK" : periodLabel === "за месяц" ? "LAST_MONTH" : "ALL_TIME"}&clip=${encodeURIComponent(c.slug)}`,
       },
     },
   ]);
@@ -2686,7 +2758,7 @@ async function handleTgUpdate(update) {
       parse_mode: "HTML",
       text: `<b>ОПЛАТА ${payment.total_amount} ⭐ ПРОШЛА</b>\n\nНачислено <b>${plan.credits}</b> PRO-роликов.\nТекущий баланс: <b>${result.credits} PRO</b>.`,
       reply_markup: {
-        inline_keyboard: [[{ text: "Открыть студию ClipFarm", web_app: { url: WEBAPP_URL } }]],
+        inline_keyboard: [[{ text: "Открыть студию ClipFarm", web_app: { url: WEBAPP_URL + "?tab=studio&v=51" } }]],
       },
     });
     return;

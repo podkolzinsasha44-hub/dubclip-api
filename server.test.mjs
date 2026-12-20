@@ -805,6 +805,19 @@ describe("Admission controls", () => {
 });
 
 describe("VOD shortlisting",()=>{
+  it("supports visual search without caching an unavailable chat", async () => {
+    const client = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => Response.json({data:{video:{
+        id:"82828282",lengthSeconds:300,owner:{login:"demo"},comments:{edges:[]}
+      }}});
+      const url = baseUrl + "/api/twitch/vod/82828282/analyze";
+      const result = await (await client(url+"?allowSilent=1")).json();
+      assert.equal(result.ok,true);
+      assert.deepEqual(result.moments,[]);
+      assert.equal((await client(url)).status,502);
+    } finally { globalThis.fetch = client; }
+  });
   it("analyses a synthetic Twitch archive, refines its only peak and reuses the result", async () => {
     const client = globalThis.fetch;
     const url = baseUrl + "/api/twitch/vod/81818181/analyze";
@@ -838,6 +851,10 @@ describe("VOD shortlisting",()=>{
       assert.equal(m.viewers, 12);
       assert.equal(m.burstStart, 240);
       assert.ok(m.start < m.estimatedMoment && m.estimatedMoment < m.end);
+      assert.equal((await client(url.replace("/analyze","/sheet/5"))).status,400);
+      assert.equal((await client(url.replace("/analyze","/sheet/0"))).status,404);
+      const context=await (await client(url.replace("/analyze","/context"))).json();
+      assert.deepEqual(context.rows,[{peak:m.peak,lines:["клатч!"]}]);
       const count = requests;
       const again = await (await client(url)).json();
       assert.equal(again.cached, true);
