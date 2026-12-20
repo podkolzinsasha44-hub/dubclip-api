@@ -628,7 +628,7 @@ app.get("/api/health", (_req, res) => {
   res.json({
     ok: true,
     version: "4.0",
-    radarBuild: "5.1-speech",
+    radarBuild: "5.2-full",
     mode: "zero-key",
     payoutGuideReviewed: REVIEWED,
     advertiserCount,
@@ -1329,6 +1329,27 @@ app.get("/api/twitch/vod/:id/sheet/:number", clipsLimiter, metadataSlots, async 
 
 // Only for an explicit on-device review. Never persist chat bodies or author IDs.
 const contextLimiter=createRateLimiter({max:4,windowMs:60_000});
+import { archiveChat } from "./archiveChat.mjs";
+app.post("/api/twitch/vod/:id/chat", createRateLimiter({max:20,windowMs:60000}), heavyJobs, smallJson, async (req,res)=>{
+  const {id}=req.params;
+  const {offset=0}=req.body ?? {};
+  if (!/^\d{6,16}$/.test(id) ||
+      !Number.isInteger(offset) || offset<0 || offset>2147483647) return res.sendStatus(400);
+  const ctrl=new AbortController();
+  res.once("close",()=>ctrl.abort());
+  res.setHeader("Cache-Control","private, no-store");
+  try {
+    const result=await archiveChat(id,offset,AbortSignal.any([ctrl.signal,AbortSignal.timeout(30000)]),
+      async (body,signal)=>{
+        const r=await fetch(TWITCH_GQL_URL,{method:"POST",signal,
+          headers:{"Client-ID":TWITCH_CLIENT_ID,"Content-Type":"application/json"},body:JSON.stringify(body)});
+        if(!r.ok) throw Error("Twitch unavailable");
+        return r.json();
+      });
+    if(!res.destroyed)res.json(result);
+  } catch { if(!res.destroyed)res.status(502).json({error:"Twitch не отдал чат"}); }
+});
+
 app.get("/api/twitch/vod/:id/context", clipsLimiter, contextLimiter, heavyJobs, async (req, res) => {
   const id = String(req.params.id);
   if (!/^\d{6,16}$/.test(id)) return res.status(400).json({error:"Некорректный ID"});
@@ -1683,7 +1704,10 @@ app.get("/api/twitch/vod/:id/segment", mediaProxyLimiter, segmentLimiter, heavyJ
     if (!mRes.ok) throw new Error(`Usher ${mRes.status}`);
     const mText = await mRes.text();
     const lines = mText.split(/\r?\n/).map((l) => l.trim());
+    const audio = req.query.audio === "1";
     const variantUrl =
+      (audio && (lines.find(l=>l.startsWith("https://") && /audio[_-]?only/i.test(l)) ||
+        lines.find(l=>l.startsWith("https://") && /(?:160|360)p/i.test(l)))) ||
       lines.find((l) => l.startsWith("https://") && /720p/i.test(l)) ||
       lines.find((l) => l.startsWith("https://") && /chunked/i.test(l)) ||
       lines.find((l) => l.startsWith("https://"));
@@ -1774,10 +1798,10 @@ app.get("/api/twitch/vod/:id/segment", mediaProxyLimiter, segmentLimiter, heavyJ
     const video = Buffer.concat(chunks);
     const digest = crypto.createHash("sha256").update(video).digest("hex");
     res.setHeader("Cache-Control","private, no-store");
-    res.setHeader("X-Speech-Ticket", issueSpeechTicket(`v1:${vodId}:${actualStart}:${digest}`, Math.max(5,Math.round(actualDuration))));
+    res.setHeader("X-Speech-Ticket", issueSpeechTicket(`v1:${vodId}:${actualStart}:${digest}`, audio ? actualDuration : Math.max(5,Math.round(actualDuration))));
     res.setHeader("Access-Control-Expose-Headers", "X-Segment-Start, X-Segment-Duration, X-Segment-Format, X-Speech-Ticket");
-    res.setHeader("X-Segment-Start", String(Math.round(actualStart)));
-    res.setHeader("X-Segment-Duration", String(Math.max(5, Math.round(actualDuration))));
+    res.setHeader("X-Segment-Start", String(audio ? actualStart : Math.round(actualStart)));
+    res.setHeader("X-Segment-Duration", String(audio ? actualDuration : Math.max(5, Math.round(actualDuration))));
     res.setHeader("X-Segment-Format", mapUrl ? "mp4" : "ts");
     return res.send(video);
   } catch (err) {

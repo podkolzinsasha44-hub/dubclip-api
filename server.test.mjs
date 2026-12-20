@@ -827,6 +827,24 @@ it("shares Whisper words only for matching Twitch media and model", async t => {
   assert.equal(await (await send(issueSpeechTicket("b",10))).json(),null);
 });
 
+it("replays partial seconds without duplicates and reports saturated seconds",async()=>{
+  const {archiveChat}=await import("./archiveChat.mjs");
+  const read=async({variables:{off}})=>{
+    const times=off===10?[10,10]:[off,off,off+1];
+    return {data:{video:{comments:{pageInfo:{hasNextPage:off<11},edges:times.map(at=>({
+      node:{contentOffsetSeconds:at,message:{fragments:[{text:"@name hello"}]}}
+    }))}}}};
+  };
+  const part=await archiveChat("123456",0,null,read);
+  assert.equal(part.rows.length,16);
+  assert.equal(part.gap,false);
+  const rest=await archiveChat("123456",part.offset,null,read);
+  assert.equal(rest.rows.length,9);
+  assert.equal(rest.rows[0].text,"hello");
+  assert.equal(rest.done,true);
+  assert.equal(rest.gap,true);
+});
+
 describe("VOD shortlisting",()=>{
   it("supports visual search without caching an unavailable chat", async () => {
     const client = globalThis.fetch;
